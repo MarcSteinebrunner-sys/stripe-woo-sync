@@ -1,13 +1,13 @@
 <?php
 /**
  * Plugin Name:     Stripe WooCommerce Sync
- * Plugin URI:      PLUGIN SITE HERE
+ * Plugin URI:      https://github.com/MarcSteinebrunner-sys/stripe-woo-sync
  * Description:     Syncs products from Stripe into WooCommerce (scheduled via WP-Cron).
  * Author:          Marc Steinebrunner
  * Author URI:      YOUR SITE HERE
  * Text Domain:     stripe-woo-sync
  * Domain Path:     /languages
- * Version:         0.2.0
+ * Version:         0.3.0
  * Requires PHP:    7.4
  * Requires Plugins: woocommerce
  * Update URI:      false
@@ -23,7 +23,15 @@ define( 'SWS_CRON_HOOK', 'sws_run_stripe_sync' );
 define( 'SWS_OPTION_API_KEY', 'sws_stripe_api_key' );
 define( 'SWS_OPTION_INTERVAL', 'sws_sync_interval' ); // hourly | twicedaily | daily
 define( 'SWS_OPTION_LAST_RESULT', 'sws_last_sync_result' );
+define( 'SWS_OPTION_DRY_RUN_RESULT', 'sws_dry_run_result' );
 define( 'SWS_OPTION_SKIPPED', 'sws_last_skipped_products' );
+define( 'SWS_OPTION_FILTER_ENABLED', 'sws_filter_enabled' );
+define( 'SWS_OPTION_FILTER_KEY', 'sws_filter_meta_key' );
+define( 'SWS_OPTION_FILTER_VALUE', 'sws_filter_meta_value' );
+define( 'SWS_OPTION_RUN_LOG', 'sws_run_log' );
+define( 'SWS_OPTION_CONSECUTIVE_FAILURES', 'sws_consecutive_failures' );
+define( 'SWS_OPTION_ALERT_EMAIL_ENABLED', 'sws_alert_email_enabled' );
+define( 'SWS_OPTION_ALERT_EMAIL_TO', 'sws_alert_email_to' );
 
 require_once __DIR__ . '/class-sws-crypto.php';
 require_once __DIR__ . '/class-sws-sync.php';
@@ -54,11 +62,12 @@ function sws_deactivate() {
 register_deactivation_hook( __FILE__, 'sws_deactivate' );
 
 /**
- * The actual cron callback — delegates to the sync class.
+ * The actual cron callback — delegates to the sync class. Always a real
+ * (non-dry) run with trigger='cron'.
  */
 function sws_run_sync_callback() {
 	$sync = new SWS_Sync();
-	$sync->run();
+	$sync->run( 'cron', false );
 }
 add_action( SWS_CRON_HOOK, 'sws_run_sync_callback' );
 
@@ -99,19 +108,23 @@ function sws_register_settings_page() {
 add_action( 'admin_menu', 'sws_register_settings_page' );
 
 /**
- * Two SEPARATE settings groups, one per form. A single shared group across
- * both the Connection and Sync tabs previously meant that saving on ONE
- * tab's form (which only POSTs that tab's own field) made WordPress's
- * options.php treat the OTHER tab's registered option as "not submitted"
- * and reset it to an empty string — e.g. saving the API key silently wiped
- * the configured sync interval. Each <form> now only ever touches the
- * option(s) it actually renders.
+ * A SEPARATE settings group per form/tab — a single shared group across
+ * two tabs previously meant that saving on ONE tab's form (which only
+ * POSTs that tab's own field) made WordPress's options.php treat the
+ * OTHER tab's registered option as "not submitted" and reset it to an
+ * empty string. Each <form> now only ever touches the option(s) it
+ * actually renders.
  */
 function sws_register_settings() {
 	register_setting( 'sws_connection_group', SWS_OPTION_API_KEY, array(
 		'sanitize_callback' => 'sws_sanitize_api_key',
 	) );
 	register_setting( 'sws_sync_group', SWS_OPTION_INTERVAL );
+	register_setting( 'sws_filter_group', SWS_OPTION_FILTER_ENABLED, array( 'sanitize_callback' => 'rest_sanitize_boolean' ) );
+	register_setting( 'sws_filter_group', SWS_OPTION_FILTER_KEY, array( 'sanitize_callback' => 'sanitize_text_field' ) );
+	register_setting( 'sws_filter_group', SWS_OPTION_FILTER_VALUE, array( 'sanitize_callback' => 'sanitize_text_field' ) );
+	register_setting( 'sws_log_group', SWS_OPTION_ALERT_EMAIL_ENABLED, array( 'sanitize_callback' => 'rest_sanitize_boolean' ) );
+	register_setting( 'sws_log_group', SWS_OPTION_ALERT_EMAIL_TO, array( 'sanitize_callback' => 'sanitize_email' ) );
 }
 add_action( 'admin_init', 'sws_register_settings' );
 
@@ -126,8 +139,10 @@ function sws_render_settings_page() {
 	if ( $can_manage_connection ) {
 		$tabs['connection'] = 'Connection';
 	}
-	$tabs['table'] = 'Table';
-	$tabs['sync']  = 'Sync';
+	$tabs['table']  = 'Table';
+	$tabs['filter'] = 'Filter';
+	$tabs['sync']   = 'Sync';
+	$tabs['log']    = 'Log';
 
 	$requested_tab = isset( $_GET['tab'] ) && is_string( $_GET['tab'] ) ? sanitize_key( $_GET['tab'] ) : '';
 	$active_tab    = array_key_exists( $requested_tab, $tabs ) ? $requested_tab : array_key_first( $tabs );
@@ -149,6 +164,10 @@ function sws_render_settings_page() {
 				sws_render_tab_connection();
 			} elseif ( 'table' === $active_tab ) {
 				sws_render_tab_table();
+			} elseif ( 'filter' === $active_tab ) {
+				sws_render_tab_filter();
+			} elseif ( 'log' === $active_tab ) {
+				sws_render_tab_log();
 			} else {
 				sws_render_tab_sync();
 			}
@@ -248,13 +267,16 @@ function sws_render_tab_table() {
 				$stripe_id   = get_post_meta( $post->ID, '_sws_stripe_product_id', true );
 				$price       = get_post_meta( $post->ID, '_price', true );
 				$recurring   = 'yes' === get_post_meta( $post->ID, '_sws_stripe_price_recurring', true );
+				$interval    = get_post_meta( $post->ID, '_sws_recurring_interval', true );
+				$interval_n  = get_post_meta( $post->ID, '_sws_recurring_interval_count', true );
 				$product_url = get_post_meta( $post->ID, '_product_url', true );
 				$dash_url    = 'https://dashboard.stripe.com/' . ( $is_test ? 'test/' : '' ) . 'products/' . rawurlencode( $stripe_id );
+				$type_label  = $recurring ? trim( 'Subscription ' . sws_format_recurring_suffix( $interval, $interval_n ) ) : 'One-time';
 				?>
 				<tr>
 					<td><a href="<?php echo esc_url( get_edit_post_link( $post->ID ) ); ?>"><?php echo esc_html( $post->post_title ); ?></a></td>
 					<td><?php echo $price !== '' ? esc_html( $price ) : '&#8212;'; ?></td>
-					<td><?php echo $recurring ? 'Subscription' : 'One-time'; ?></td>
+					<td><?php echo esc_html( $type_label ); ?></td>
 					<td><?php echo 'publish' === $post->post_status ? '<span style="color:#2271b1;">Active</span>' : '<span style="color:#d63638;">Archived</span>'; ?></td>
 					<td><a href="<?php echo esc_url( $dash_url ); ?>" target="_blank" rel="noopener noreferrer"><?php echo esc_html( $stripe_id ); ?></a></td>
 					<td><?php echo $product_url ? '<a href="' . esc_url( $product_url ) . '" target="_blank" rel="noopener noreferrer">open</a>' : '&#8212;'; ?></td>
@@ -302,17 +324,139 @@ function sws_render_skipped_section( $is_test ) {
 }
 
 /**
- * Tab 3: Sync — schedule + manual trigger + last-run summary.
+ * Tab 3: Filter — optional "only sync products Stripe-flagged for this"
+ * metadata filter. Off by default; enabling it never immediately archives
+ * anything on its own — the admin previews the impact (Dry run / Preview
+ * button) and explicitly applies it via a confirmed, cap-bypassing action.
+ */
+function sws_render_tab_filter() {
+	$enabled = (bool) get_option( SWS_OPTION_FILTER_ENABLED, false );
+	$key     = get_option( SWS_OPTION_FILTER_KEY, 'sync_to_woo' );
+	$value   = get_option( SWS_OPTION_FILTER_VALUE, 'true' );
+	?>
+	<form method="post" action="options.php">
+		<?php settings_fields( 'sws_filter_group' ); ?>
+		<table class="form-table">
+			<tr>
+				<th scope="row"><label for="sws_filter_enabled">Only sync flagged products</label></th>
+				<td>
+					<label>
+						<input type="checkbox" id="sws_filter_enabled" name="<?php echo esc_attr( SWS_OPTION_FILTER_ENABLED ); ?>" value="1" <?php checked( $enabled ); ?> />
+						Only sync Stripe products carrying a matching metadata key/value (default: OFF &mdash; every active Stripe product is synced, same as before this setting existed).
+					</label>
+				</td>
+			</tr>
+			<tr>
+				<th scope="row"><label for="sws_filter_key">Metadata key</label></th>
+				<td><input type="text" id="sws_filter_key" name="<?php echo esc_attr( SWS_OPTION_FILTER_KEY ); ?>" value="<?php echo esc_attr( $key ); ?>" class="regular-text" /></td>
+			</tr>
+			<tr>
+				<th scope="row"><label for="sws_filter_value">Required value</label></th>
+				<td><input type="text" id="sws_filter_value" name="<?php echo esc_attr( SWS_OPTION_FILTER_VALUE ); ?>" value="<?php echo esc_attr( $value ); ?>" class="regular-text" /></td>
+			</tr>
+		</table>
+		<p class="description">On each Stripe product, set metadata <code><?php echo esc_html( $key ); ?> = <?php echo esc_html( $value ); ?></code> to include it once this is enabled. Comparison is case-insensitive.</p>
+		<?php submit_button( 'Save filter settings' ); ?>
+	</form>
+
+	<?php if ( $enabled ) : ?>
+		<h2 style="margin-top: 30px;">Apply the filter</h2>
+		<p>Turning this setting on by itself does <strong>not</strong> archive anything yet &mdash; preview the impact first, then apply it explicitly.</p>
+		<form method="post">
+			<?php wp_nonce_field( 'sws_preview_filter', 'sws_preview_filter_nonce' ); ?>
+			<input type="hidden" name="sws_action" value="preview_filter" />
+			<?php submit_button( 'Preview impact', 'secondary', 'submit', false ); ?>
+		</form>
+		<?php
+		$preview = get_transient( 'sws_filter_preview' );
+		if ( $preview && ! is_wp_error( $preview ) ) :
+			?>
+			<div class="notice notice-warning inline" style="margin-top: 10px;">
+				<p>
+					Of Stripe's active products, <strong><?php echo (int) $preview['matching']; ?></strong> match this filter.
+					Applying it now would archive <strong><?php echo (int) $preview['would_archive']; ?></strong> of the
+					<?php echo (int) $preview['total_published']; ?> currently-published synced product(s) that do NOT match
+					(set to draft, never deleted &mdash; reversible by disabling the filter and syncing again).
+				</p>
+			</div>
+			<form method="post" onsubmit="return confirm('Archive <?php echo (int) $preview['would_archive']; ?> product(s) that do not match the filter? This sets them to draft, it does not delete them.');">
+				<?php wp_nonce_field( 'sws_apply_filter', 'sws_apply_filter_nonce' ); ?>
+				<input type="hidden" name="sws_action" value="apply_filter" />
+				<?php submit_button( 'Apply filter now', 'primary', 'submit', false ); ?>
+			</form>
+		<?php elseif ( is_wp_error( $preview ) ) : ?>
+			<div class="notice notice-error inline"><p>Preview failed: <?php echo esc_html( $preview->get_error_message() ); ?></p></div>
+		<?php endif; ?>
+	<?php endif; ?>
+	<?php
+}
+
+/**
+ * Handle the Filter tab's "Preview impact" button — read-only, stores the
+ * result in a short-lived transient so it survives the redirect back to
+ * the same page.
+ */
+function sws_handle_preview_filter() {
+	if ( ! ( isset( $_POST['sws_action'] ) && 'preview_filter' === $_POST['sws_action']
+		&& isset( $_POST['sws_preview_filter_nonce'] )
+		&& wp_verify_nonce( $_POST['sws_preview_filter_nonce'], 'sws_preview_filter' )
+		&& current_user_can( 'manage_woocommerce' ) )
+	) {
+		return;
+	}
+
+	$api_key = sws_get_stripe_api_key();
+	if ( empty( $api_key ) ) {
+		set_transient( 'sws_filter_preview', new WP_Error( 'no_key', 'No Stripe API key configured.' ), 60 );
+		return;
+	}
+
+	$client = new SWS_Stripe_Client( $api_key );
+	$sync   = new SWS_Sync();
+	$result = $sync->preview_filter_impact( $client, get_option( SWS_OPTION_FILTER_KEY, 'sync_to_woo' ), get_option( SWS_OPTION_FILTER_VALUE, 'true' ) );
+	set_transient( 'sws_filter_preview', $result, 5 * MINUTE_IN_SECONDS );
+}
+add_action( 'admin_init', 'sws_handle_preview_filter' );
+
+/**
+ * Handle the Filter tab's "Apply filter now" button — a real sync run,
+ * but one that deliberately bypasses the archive-fraction safety cap: the
+ * admin already saw and confirmed the exact count via the preview step
+ * immediately before this, so the usual "this looks suspicious" guard
+ * would only be in the way here.
+ */
+function sws_handle_apply_filter() {
+	if ( ! ( isset( $_POST['sws_action'] ) && 'apply_filter' === $_POST['sws_action']
+		&& isset( $_POST['sws_apply_filter_nonce'] )
+		&& wp_verify_nonce( $_POST['sws_apply_filter_nonce'], 'sws_apply_filter' )
+		&& current_user_can( 'manage_woocommerce' ) )
+	) {
+		return;
+	}
+
+	$sync = new SWS_Sync();
+	$sync->run( 'apply_filter', false, true );
+	delete_transient( 'sws_filter_preview' );
+	add_action( 'admin_notices', function () {
+		echo '<div class="notice notice-success"><p>Filter applied — see the Table/Log tabs for the result.</p></div>';
+	} );
+}
+add_action( 'admin_init', 'sws_handle_apply_filter' );
+
+/**
+ * Tab 4: Sync — schedule + manual trigger + last-run summary.
  */
 function sws_render_tab_sync() {
 	$next_run = wp_next_scheduled( SWS_CRON_HOOK );
 	$last     = get_option( SWS_OPTION_LAST_RESULT );
+	$dry      = get_option( SWS_OPTION_DRY_RUN_RESULT );
 	?>
 	<?php if ( $last && empty( $last['error'] ) ) : ?>
 		<div class="notice notice-info inline">
 			<p>
-				Last sync run: <strong><?php echo esc_html( wp_date( 'Y-m-d H:i:s', $last['timestamp'] ) ); ?></strong>
+				Last sync run (<?php echo esc_html( $last['trigger'] ?? 'cron' ); ?>): <strong><?php echo esc_html( wp_date( 'Y-m-d H:i:s', $last['timestamp'] ) ); ?></strong>
 				&mdash; <?php echo (int) $last['fetched']; ?> found,
+				<?php echo (int) ( $last['filtered_out'] ?? 0 ); ?> filtered out,
 				<?php echo (int) $last['created']; ?> created,
 				<?php echo (int) $last['updated']; ?> updated,
 				<?php echo (int) $last['skipped']; ?> skipped,
@@ -324,6 +468,21 @@ function sws_render_tab_sync() {
 			<p>Last sync run (<?php echo esc_html( wp_date( 'Y-m-d H:i:s', $last['timestamp'] ) ); ?>) FAILED and changed nothing: <?php echo esc_html( $last['error'] ); ?></p>
 		</div>
 	<?php endif; ?>
+
+	<?php if ( $dry && empty( $dry['error'] ) ) : ?>
+		<div class="notice notice-warning inline">
+			<p>
+				Last DRY RUN preview (<?php echo esc_html( wp_date( 'Y-m-d H:i:s', $dry['timestamp'] ) ); ?>, nothing was changed):
+				<?php echo (int) $dry['fetched']; ?> found,
+				<?php echo (int) ( $dry['filtered_out'] ?? 0 ); ?> filtered out,
+				<?php echo (int) $dry['created']; ?> would be created,
+				<?php echo (int) $dry['updated']; ?> would be updated,
+				<?php echo (int) $dry['skipped']; ?> would be skipped,
+				<?php echo (int) $dry['archived']; ?> would be archived.
+			</p>
+		</div>
+	<?php endif; ?>
+
 	<form method="post" action="options.php">
 		<?php settings_fields( 'sws_sync_group' ); ?>
 		<table class="form-table">
@@ -341,30 +500,115 @@ function sws_render_tab_sync() {
 		</table>
 		<?php submit_button( 'Save interval' ); ?>
 	</form>
-	<form method="post">
+	<form method="post" style="display:inline-block; margin-right: 10px;">
 		<?php wp_nonce_field( 'sws_run_now', 'sws_run_now_nonce' ); ?>
 		<input type="hidden" name="sws_action" value="run_now" />
-		<?php submit_button( 'Sync now', 'secondary' ); ?>
+		<?php submit_button( 'Sync now', 'secondary', 'submit', false ); ?>
+	</form>
+	<form method="post" style="display:inline-block;">
+		<?php wp_nonce_field( 'sws_dry_run', 'sws_dry_run_nonce' ); ?>
+		<input type="hidden" name="sws_action" value="dry_run" />
+		<?php submit_button( 'Dry run (preview only, changes nothing)', 'secondary', 'submit', false ); ?>
 	</form>
 	<?php
 }
 
 /**
- * Handle the "Sync now" button (manual trigger, bypassing the cron schedule).
+ * Handle the "Sync now" / "Dry run" buttons (manual triggers, bypassing
+ * the cron schedule).
  */
 function sws_handle_manual_run() {
-	if ( isset( $_POST['sws_action'] ) && 'run_now' === $_POST['sws_action']
+	if ( ! current_user_can( 'manage_woocommerce' ) || ! isset( $_POST['sws_action'] ) ) {
+		return;
+	}
+
+	if ( 'run_now' === $_POST['sws_action']
 		&& isset( $_POST['sws_run_now_nonce'] )
 		&& wp_verify_nonce( $_POST['sws_run_now_nonce'], 'sws_run_now' )
-		&& current_user_can( 'manage_woocommerce' )
 	) {
-		sws_run_sync_callback();
+		$sync = new SWS_Sync();
+		$sync->run( 'manual', false );
 		add_action( 'admin_notices', function () {
-			echo '<div class="notice notice-success"><p>Stripe sync executed manually (see log).</p></div>';
+			echo '<div class="notice notice-success"><p>Stripe sync executed manually.</p></div>';
+		} );
+	} elseif ( 'dry_run' === $_POST['sws_action']
+		&& isset( $_POST['sws_dry_run_nonce'] )
+		&& wp_verify_nonce( $_POST['sws_dry_run_nonce'], 'sws_dry_run' )
+	) {
+		$sync = new SWS_Sync();
+		$sync->run( 'manual', true );
+		add_action( 'admin_notices', function () {
+			echo '<div class="notice notice-success"><p>Dry run complete — nothing was changed, see the preview above.</p></div>';
 		} );
 	}
 }
 add_action( 'admin_init', 'sws_handle_manual_run' );
+
+/**
+ * Tab 5: Log — last N runs, plus the failure-alert email setting.
+ */
+function sws_render_tab_log() {
+	?>
+	<form method="post" action="options.php">
+		<?php settings_fields( 'sws_log_group' ); ?>
+		<table class="form-table">
+			<tr>
+				<th scope="row"><label for="sws_alert_email_enabled">Email alert</label></th>
+				<td>
+					<label>
+						<input type="checkbox" id="sws_alert_email_enabled" name="<?php echo esc_attr( SWS_OPTION_ALERT_EMAIL_ENABLED ); ?>" value="1" <?php checked( (bool) get_option( SWS_OPTION_ALERT_EMAIL_ENABLED, false ) ); ?> />
+						Send ONE email after <?php echo (int) SWS_Sync::FAILURE_ALERT_THRESHOLD; ?> sync runs in a row have failed (not one email per failed run).
+					</label>
+				</td>
+			</tr>
+			<tr>
+				<th scope="row"><label for="sws_alert_email_to">Send to</label></th>
+				<td><input type="email" id="sws_alert_email_to" name="<?php echo esc_attr( SWS_OPTION_ALERT_EMAIL_TO ); ?>" value="<?php echo esc_attr( get_option( SWS_OPTION_ALERT_EMAIL_TO, '' ) ); ?>" class="regular-text" placeholder="<?php echo esc_attr( get_option( 'admin_email' ) ); ?>" />
+				<p class="description">Leave blank to use the site admin email.</p></td>
+			</tr>
+		</table>
+		<?php submit_button( 'Save' ); ?>
+	</form>
+
+	<h2 style="margin-top: 30px;">Last <?php echo (int) SWS_Sync::MAX_LOG_ENTRIES; ?> runs</h2>
+	<?php
+	$log = array_reverse( get_option( SWS_OPTION_RUN_LOG, array() ) );
+	if ( empty( $log ) ) {
+		echo '<p>No runs recorded yet.</p>';
+		return;
+	}
+	?>
+	<table class="wp-list-table widefat fixed striped">
+		<thead>
+			<tr>
+				<th>Time</th>
+				<th>Trigger</th>
+				<th>Result</th>
+			</tr>
+		</thead>
+		<tbody>
+			<?php foreach ( $log as $entry ) : ?>
+				<tr>
+					<td><?php echo esc_html( wp_date( 'Y-m-d H:i:s', $entry['timestamp'] ) ); ?></td>
+					<td><?php echo esc_html( $entry['trigger'] . ( ! empty( $entry['dry_run'] ) ? ' (dry run)' : '' ) ); ?></td>
+					<td>
+						<?php if ( ! empty( $entry['error'] ) ) : ?>
+							<span style="color:#d63638;">FAILED: <?php echo esc_html( $entry['error'] ); ?></span>
+						<?php else : ?>
+							<?php echo (int) $entry['fetched']; ?> found,
+							<?php echo (int) ( $entry['filtered_out'] ?? 0 ); ?> filtered out,
+							<?php echo (int) $entry['created']; ?> created,
+							<?php echo (int) $entry['updated']; ?> updated,
+							<?php echo (int) $entry['skipped']; ?> skipped,
+							<?php echo (int) $entry['archived']; ?> archived
+						<?php endif; ?>
+					</td>
+				</tr>
+			<?php endforeach; ?>
+		</tbody>
+	</table>
+	<?php
+}
 
 /**
  * Trigger a sync automatically whenever the Stripe API key is actually
@@ -375,8 +619,12 @@ add_action( 'admin_init', 'sws_handle_manual_run' );
  * this). Covers both the very first save (add_option) and later changes
  * (update_option).
  */
-add_action( 'add_option_' . 'sws_stripe_api_key', 'sws_run_sync_callback' );
-add_action( 'update_option_' . 'sws_stripe_api_key', 'sws_run_sync_callback' );
+function sws_run_sync_on_key_change() {
+	$sync = new SWS_Sync();
+	$sync->run( 'key_change', false );
+}
+add_action( 'add_option_' . 'sws_stripe_api_key', 'sws_run_sync_on_key_change' );
+add_action( 'update_option_' . 'sws_stripe_api_key', 'sws_run_sync_on_key_change' );
 
 /**
  * Plugins list page: add a direct "Settings" link next to
@@ -439,3 +687,66 @@ function sws_edit_screen_notice() {
 	echo '<div class="notice notice-warning"><p>This product is synced automatically from Stripe (' . esc_html( $stripe_id ) . '). Changes to title/price/description/payment link will be overwritten on the next sync run &mdash; please edit it in Stripe instead. (Unpublishing/trashing it here IS respected by the sync.)</p></div>';
 }
 add_action( 'edit_form_top', 'sws_edit_screen_notice' );
+
+/**
+ * Format the "/ month" / "every 3 months" price suffix for a recurring
+ * (subscription) price. Returns '' for a one-time price ($interval empty)
+ * so callers never need a separate branch for that case. Fully
+ * translatable — ready for a bundled German translation in a later phase.
+ *
+ * @param string     $interval       'day'|'week'|'month'|'year', or '' for one-time.
+ * @param int|string $interval_count
+ * @return string
+ */
+function sws_format_recurring_suffix( $interval, $interval_count ) {
+	if ( empty( $interval ) ) {
+		return '';
+	}
+	$count = max( 1, (int) $interval_count );
+
+	$labels = array(
+		'day'   => array( __( 'day', 'stripe-woo-sync' ), __( 'days', 'stripe-woo-sync' ) ),
+		'week'  => array( __( 'week', 'stripe-woo-sync' ), __( 'weeks', 'stripe-woo-sync' ) ),
+		'month' => array( __( 'month', 'stripe-woo-sync' ), __( 'months', 'stripe-woo-sync' ) ),
+		'year'  => array( __( 'year', 'stripe-woo-sync' ), __( 'years', 'stripe-woo-sync' ) ),
+	);
+	if ( ! isset( $labels[ $interval ] ) ) {
+		return '';
+	}
+
+	if ( 1 === $count ) {
+		/* translators: %s: billing interval unit, e.g. "month" */
+		return sprintf( __( '/ %s', 'stripe-woo-sync' ), $labels[ $interval ][0] );
+	}
+	/* translators: 1: number of units, 2: billing interval unit plural, e.g. "3", "months" */
+	return sprintf( __( 'every %1$d %2$s', 'stripe-woo-sync' ), $count, $labels[ $interval ][1] );
+}
+
+/**
+ * Append the recurring-interval suffix to a synced product's displayed
+ * price, on both the single product page and product listings (both use
+ * WooCommerce's own get_price_html(), so one filter covers both). A
+ * one-time price (no interval stored) is completely unaffected.
+ *
+ * @param string     $html
+ * @param WC_Product $product
+ * @return string
+ */
+function sws_append_recurring_to_price_html( $html, $product ) {
+	$product_id = $product->get_id();
+	$stripe_id  = get_post_meta( $product_id, '_sws_stripe_product_id', true );
+	if ( empty( $stripe_id ) ) {
+		return $html;
+	}
+	$interval = get_post_meta( $product_id, '_sws_recurring_interval', true );
+	if ( empty( $interval ) ) {
+		return $html; // one-time price — no suffix
+	}
+	$count  = get_post_meta( $product_id, '_sws_recurring_interval_count', true );
+	$suffix = sws_format_recurring_suffix( $interval, $count );
+	if ( '' === $suffix ) {
+		return $html;
+	}
+	return $html . ' <span class="sws-recurring-interval">' . esc_html( $suffix ) . '</span>';
+}
+add_filter( 'woocommerce_get_price_html', 'sws_append_recurring_to_price_html', 10, 2 );

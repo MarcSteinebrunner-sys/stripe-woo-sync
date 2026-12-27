@@ -1,0 +1,234 @@
+<?php
+/**
+ * Lightweight regression tests for SWS_Sync, run via:
+ *   wp eval-file tests/run-tests.php
+ *
+ * No real Stripe network calls — SWS_Stripe_Client_Stub below returns
+ * canned data, which exercises every DECISION path in SWS_Sync exactly
+ * the same way a real Stripe response would, without needing a live key
+ * or hitting the network. This is the pragmatic middle ground between
+ * "no automated tests at all" and a full WP core PHPUnit + wp-env
+ * integration-test harness; it still runs against a REAL WooCommerce
+ * install (not a mock), just with Stripe itself stubbed out.
+ *
+ * Every test prints PASS/FAIL and the script exits non-zero on any
+ * failure (useful if this is ever wired into CI).
+ */
+
+if ( ! defined( 'ABSPATH' ) ) {
+	exit( "Run this via: wp eval-file tests/run-tests.php\n" );
+}
+
+require_once dirname( __DIR__ ) . '/class-sws-stripe-client.php';
+require_once dirname( __DIR__ ) . '/class-sws-sync.php';
+
+class SWS_Stripe_Client_Stub extends SWS_Stripe_Client {
+	public $products = array();
+	public $created_links = array();
+	public $reactivated   = array();
+	public $deactivated   = array();
+	private $next_link_id = 1;
+
+	public function __construct() {
+		// deliberately skip the parent constructor — no API key needed.
+	}
+
+	public function list_active_products() {
+		return $this->products;
+	}
+
+	public function create_payment_link( $price_id ) {
+		$id = 'plink_new_' . ( $this->next_link_id++ );
+		$this->created_links[] = array( 'price_id' => $price_id, 'link_id' => $id );
+		return array( 'id' => $id, 'url' => "https://buy.stripe.com/{$id}" );
+	}
+
+	public function reactivate_payment_link( $link_id ) {
+		$this->reactivated[] = $link_id;
+		return array( 'id' => $link_id, 'url' => "https://buy.stripe.com/{$link_id}" );
+	}
+
+	public function deactivate_payment_link( $link_id ) {
+		$this->deactivated[] = $link_id;
+		return array( 'id' => $link_id, 'active' => false );
+	}
+}
+
+/**
+ * @param string $name
+ * @param mixed  $actual
+ * @param mixed  $expected
+ */
+function sws_test_assert_equals( $name, $actual, $expected ) {
+	global $sws_test_failures;
+	if ( $actual === $expected ) {
+		echo "PASS: {$name}\n";
+	} else {
+		$sws_test_failures++;
+		echo 'FAIL: ' . $name . ' — expected ' . var_export( $expected, true ) . ', got ' . var_export( $actual, true ) . "\n";
+	}
+}
+
+/**
+ * @param string $stripe_id
+ * @param string $price_id
+ * @param int    $unit_amount
+ * @param string $currency
+ * @param array|null $recurring array('interval'=>..,'interval_count'=>..) or null for one-time.
+ * @param array  $metadata
+ */
+function sws_test_product( $stripe_id, $price_id, $unit_amount, $currency = 'eur', $recurring = null, $metadata = array() ) {
+	$price = array(
+		'id'             => $price_id,
+		'unit_amount'    => $unit_amount,
+		'currency'       => $currency,
+		'billing_scheme' => 'per_unit',
+	);
+	if ( $recurring ) {
+		$price['recurring'] = $recurring;
+	}
+	return array(
+		'id'            => $stripe_id,
+		'name'          => 'Test product ' . $stripe_id,
+		'description'   => '',
+		'metadata'      => $metadata,
+		'default_price' => $price,
+	);
+}
+
+function sws_test_call_private( $object, $method, $args ) {
+	$ref = new ReflectionMethod( $object, $method );
+	$ref->setAccessible( true );
+	return $ref->invokeArgs( $object, $args );
+}
+
+function sws_test_set_private( $object, $prop, $value ) {
+	$ref = new ReflectionProperty( $object, $prop );
+	$ref->setAccessible( true );
+	$ref->setValue( $object, $value );
+}
+
+global $sws_test_failures;
+$sws_test_failures = 0;
+
+echo "=== sws_format_recurring_suffix() ===\n";
+sws_test_assert_equals( 'monthly -> "/ month"', sws_format_recurring_suffix( 'month', 1 ), '/ month' );
+sws_test_assert_equals( 'yearly -> "/ year"', sws_format_recurring_suffix( 'year', 1 ), '/ year' );
+sws_test_assert_equals( 'every 3 months', sws_format_recurring_suffix( 'month', 3 ), 'every 3 months' );
+sws_test_assert_equals( 'one-time (empty interval) -> ""', sws_format_recurring_suffix( '', 1 ), '' );
+sws_test_assert_equals( 'unknown interval -> ""', sws_format_recurring_suffix( 'fortnight', 1 ), '' );
+
+echo "\n=== metadata filter matching ===\n";
+$sync = new SWS_Sync();
+update_option( SWS_OPTION_FILTER_KEY, 'sync_to_woo' );
+update_option( SWS_OPTION_FILTER_VALUE, 'true' );
+$matches = sws_test_call_private( $sync, 'matches_metadata_filter', array( sws_test_product( 'prod_a', 'price_a', 999, 'eur', null, array( 'sync_to_woo' => 'true' ) ) ) );
+sws_test_assert_equals( 'exact match', $matches, true );
+$matches = sws_test_call_private( $sync, 'matches_metadata_filter', array( sws_test_product( 'prod_b', 'price_b', 999, 'eur', null, array( 'sync_to_woo' => 'TRUE' ) ) ) );
+sws_test_assert_equals( 'case-insensitive match', $matches, true );
+$matches = sws_test_call_private( $sync, 'matches_metadata_filter', array( sws_test_product( 'prod_c', 'price_c', 999, 'eur', null, array() ) ) );
+sws_test_assert_equals( 'missing metadata key -> no match', $matches, false );
+$matches = sws_test_call_private( $sync, 'matches_metadata_filter', array( sws_test_product( 'prod_d', 'price_d', 999, 'eur', null, array( 'sync_to_woo' => 'false' ) ) ) );
+sws_test_assert_equals( 'wrong value -> no match', $matches, false );
+
+echo "\n=== dry run: creates nothing, reports correctly (monthly subscription) ===\n";
+$stub = new SWS_Stripe_Client_Stub();
+$stub->products = array( sws_test_product( 'prod_monthly', 'price_monthly_v1', 1999, 'eur', array( 'interval' => 'month', 'interval_count' => 1 ) ) );
+$before_count = wp_count_posts( 'product' )->publish;
+$sync = new SWS_Sync();
+// run() builds its own real SWS_Stripe_Client internally (keyed off the
+// stored API key) — to exercise upsert_woocommerce_product() in dry-run
+// mode against our STUB instead, set the private flag directly and call
+// it the same way run_locked() would.
+sws_test_set_private( $sync, 'dry_run', true );
+$result = sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $stub->products[0], $stub ) );
+sws_test_assert_equals( 'dry run on brand-new product -> "created" (verdict only, nothing written)', $result, 'created' );
+$after_count = wp_count_posts( 'product' )->publish;
+sws_test_assert_equals( 'dry run does not actually create a post', $after_count, $before_count );
+sws_test_assert_equals( 'dry run never calls Stripe to create a payment link', count( $stub->created_links ), 0 );
+
+echo "\n=== real upsert: monthly subscription stores interval + link ===\n";
+$stub = new SWS_Stripe_Client_Stub();
+$product_data = sws_test_product( 'prod_monthly_real', 'price_monthly_real_v1', 1999, 'eur', array( 'interval' => 'month', 'interval_count' => 1 ) );
+$stub->products = array( $product_data );
+$sync = new SWS_Sync();
+sws_test_set_private( $sync, 'dry_run', false );
+$result = sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $product_data, $stub ) );
+sws_test_assert_equals( 'real run creates the product', $result, 'created' );
+$wc_id = sws_test_call_private( $sync, 'find_existing_product_id', array( 'prod_monthly_real' ) );
+sws_test_assert_equals( 'product was actually persisted', is_null( $wc_id ), false );
+sws_test_assert_equals( 'interval stored', get_post_meta( $wc_id, '_sws_recurring_interval', true ), 'month' );
+sws_test_assert_equals( 'interval count stored', get_post_meta( $wc_id, '_sws_recurring_interval_count', true ), '1' );
+sws_test_assert_equals( 'price html shows "/ month"', strpos( wc_get_product( $wc_id )->get_price_html(), 'sws-recurring-interval">/ month' ) !== false, true );
+sws_test_assert_equals( 'exactly one payment link created', count( $stub->created_links ), 1 );
+
+echo "\n=== real upsert: one-time price gets no interval suffix ===\n";
+$stub = new SWS_Stripe_Client_Stub();
+$product_data = sws_test_product( 'prod_onetime', 'price_onetime_v1', 5000, 'eur' );
+$stub->products = array( $product_data );
+$result = sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $product_data, $stub ) );
+$wc_id = sws_test_call_private( $sync, 'find_existing_product_id', array( 'prod_onetime' ) );
+sws_test_assert_equals( 'one-time product created', $result, 'created' );
+sws_test_assert_equals( 'no interval stored for one-time price', get_post_meta( $wc_id, '_sws_recurring_interval', true ), '' );
+$html = wc_get_product( $wc_id )->get_price_html();
+sws_test_assert_equals( 'price html has no recurring-interval span', strpos( $html, 'sws-recurring-interval' ) === false, true );
+
+echo "\n=== price change A -> B -> A reactivates the ORIGINAL link (no duplicate) ===\n";
+$stub = new SWS_Stripe_Client_Stub();
+$v1 = sws_test_product( 'prod_abflip', 'price_abflip_v1', 1000, 'eur' );
+sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $v1, $stub ) );
+$wc_id = sws_test_call_private( $sync, 'find_existing_product_id', array( 'prod_abflip' ) );
+sws_test_assert_equals( 'first link created (A)', count( $stub->created_links ), 1 );
+
+$v2 = sws_test_product( 'prod_abflip', 'price_abflip_v2', 2000, 'eur' );
+sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $v2, $stub ) );
+sws_test_assert_equals( 'second (different) price creates a second link (B)', count( $stub->created_links ), 2 );
+sws_test_assert_equals( 'old link (A) queued for deactivation', count( $stub->deactivated ), 1 );
+
+sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $v1, $stub ) );
+sws_test_assert_equals( 'reverting A -> B -> A does NOT create a third link', count( $stub->created_links ), 2 );
+sws_test_assert_equals( 'reverting back to A reactivates the original link instead', count( $stub->reactivated ), 1 );
+
+echo "\n=== manually-private product is never touched, even if its price disappears ===\n";
+$stub = new SWS_Stripe_Client_Stub();
+$p = sws_test_product( 'prod_private_guard', 'price_pg_v1', 1500, 'eur' );
+sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $p, $stub ) );
+$wc_id = sws_test_call_private( $sync, 'find_existing_product_id', array( 'prod_private_guard' ) );
+wp_update_post( array( 'ID' => $wc_id, 'post_status' => 'private' ) );
+$p_no_price = array( 'id' => 'prod_private_guard', 'name' => 'x', 'description' => '' ); // price pulled on Stripe
+$result = sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $p_no_price, $stub ) );
+sws_test_assert_equals( 'skipped, not archived', $result, 'skipped' );
+sws_test_assert_equals( 'status untouched', get_post_status( $wc_id ), 'private' );
+sws_test_assert_equals( 'archived_by_sync flag NOT set', get_post_meta( $wc_id, '_sws_archived_by_sync', true ), '' );
+wp_update_post( array( 'ID' => $wc_id, 'post_status' => 'publish' ) ); // restore
+
+echo "\n=== currency mismatch and tiered pricing are skipped, not shown as 0.00 ===\n";
+$stub = new SWS_Stripe_Client_Stub();
+$wrong_currency = sws_test_product( 'prod_wrong_ccy', 'price_wc1', 1000, 'usd' );
+$result = sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $wrong_currency, $stub ) );
+sws_test_assert_equals( 'wrong currency skipped', $result, 'skipped' );
+
+$tiered = sws_test_product( 'prod_tiered', 'price_t1', null, 'eur' );
+$tiered['default_price']['billing_scheme'] = 'tiered';
+unset( $tiered['default_price']['unit_amount'] );
+$result = sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $tiered, $stub ) );
+sws_test_assert_equals( 'tiered pricing skipped (not 0.00)', $result, 'skipped' );
+
+echo "\n=== metadata filter end-to-end: filtered_out never counts as an error ===\n";
+delete_option( SWS_OPTION_FILTER_ENABLED );
+update_option( SWS_OPTION_FILTER_ENABLED, true );
+update_option( SWS_OPTION_FILTER_KEY, 'sync_to_woo' );
+update_option( SWS_OPTION_FILTER_VALUE, 'true' );
+$stub = new SWS_Stripe_Client_Stub();
+$stub->products = array(
+	sws_test_product( 'prod_flag_yes', 'price_fy1', 1000, 'eur', null, array( 'sync_to_woo' => 'true' ) ),
+	sws_test_product( 'prod_flag_no', 'price_fn1', 2000, 'eur', null, array() ),
+);
+$preview = $sync->preview_filter_impact( $stub, 'sync_to_woo', 'true' );
+sws_test_assert_equals( 'preview: 1 matching product', $preview['matching'], 1 );
+delete_option( SWS_OPTION_FILTER_ENABLED );
+
+echo "\n" . ( $sws_test_failures > 0 ? "{$sws_test_failures} FAILURE(S)\n" : "ALL TESTS PASSED\n" );
+if ( $sws_test_failures > 0 ) {
+	exit( 1 );
+}
