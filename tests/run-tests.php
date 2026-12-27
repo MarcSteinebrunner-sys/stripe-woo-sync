@@ -339,6 +339,19 @@ function sws_test_run_all() {
 	sws_test_assert_equals( 'already_running -> warning notice, not success', strpos( sws_format_run_notice( array( 'status' => 'already_running' ), false ), 'notice-success' ) === false, true );
 	sws_test_assert_equals( 'no_api_key -> error notice, not success', strpos( sws_format_run_notice( array( 'status' => 'no_api_key' ), false ), 'notice-success' ) === false, true );
 
+	echo "\n=== sync lock name is scoped to this site's DB name + table prefix ===\n";
+	global $wpdb;
+	$sync = new SWS_Sync();
+	$lock_name_1 = sws_test_call_private( $sync, 'get_lock_name', array() );
+	$lock_name_2 = sws_test_call_private( $sync, 'get_lock_name', array() );
+	sws_test_assert_equals( 'lock name is deterministic for this site', $lock_name_1, $lock_name_2 );
+	sws_test_assert_equals( 'lock name fits MySQL\'s 64-char GET_LOCK() limit', strlen( $lock_name_1 ) <= 64, true );
+	$original_prefix = $wpdb->prefix;
+	$wpdb->prefix     = $original_prefix . '_other_site';
+	$lock_name_other  = sws_test_call_private( $sync, 'get_lock_name', array() );
+	$wpdb->prefix     = $original_prefix;
+	sws_test_assert_equals( 'a different site (table prefix) gets a different lock name', $lock_name_1 !== $lock_name_other, true );
+
 	echo "\n=== end-to-end via SWS_Sync::run() with an injected stub client ===\n";
 	// This is the one thing per-method tests above can never cover: the
 	// full run() path (lock, filter split, archive cap, run log, failure
