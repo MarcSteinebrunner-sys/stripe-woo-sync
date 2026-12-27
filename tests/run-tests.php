@@ -283,17 +283,30 @@ $inject_failure = function () use ( $failing_client ) {
 	return $failing_client;
 };
 add_filter( 'sws_stripe_client', $inject_failure );
+// Remove every OTHER admin_notices callback first (WooCommerce and
+// other plugins register their own, some of which hit a remote
+// check/version call when fired outside a real wp-admin screen context
+// -- that hung the whole test run for minutes). We only want to
+// capture the ONE notice sws_handle_manual_run() itself adds.
+$previous_admin_notices_hooks = $GLOBALS['wp_filter']['admin_notices'] ?? null;
+remove_all_actions( 'admin_notices' );
 sws_handle_manual_run();
 ob_start();
 do_action( 'admin_notices' );
 $notice_html = ob_get_clean();
+remove_all_actions( 'admin_notices' );
+if ( null !== $previous_admin_notices_hooks ) {
+	$GLOBALS['wp_filter']['admin_notices'] = $previous_admin_notices_hooks;
+}
 remove_filter( 'sws_stripe_client', $inject_failure );
 unset( $_POST['sws_action'], $_POST['sws_run_now_nonce'] );
 wp_set_current_user( $previous_user );
 if ( false === $previous_key_option ) {
 	delete_option( SWS_OPTION_API_KEY );
 } else {
+	remove_action( 'update_option_' . 'sws_stripe_api_key', 'sws_run_sync_on_key_change' );
 	update_option( SWS_OPTION_API_KEY, $previous_key_option );
+	add_action( 'update_option_' . 'sws_stripe_api_key', 'sws_run_sync_on_key_change' );
 }
 sws_test_assert_equals( 'handler-level: API error never shows notice-success', strpos( $notice_html, 'notice-success' ) === false, true );
 sws_test_assert_equals( 'handler-level: API error shows notice-error', strpos( $notice_html, 'notice-error' ) !== false, true );
