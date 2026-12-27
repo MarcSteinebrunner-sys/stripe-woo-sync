@@ -237,6 +237,44 @@ sws_test_assert_equals( 'error -> error notice with the message', strpos( sws_fo
 sws_test_assert_equals( 'error notice uses notice-error', strpos( sws_format_run_notice( array( 'status' => 'error', 'error' => 'x' ), false ), 'notice-error' ) !== false, true );
 sws_test_assert_equals( 'already_running -> warning notice, not success', strpos( sws_format_run_notice( array( 'status' => 'already_running' ), false ), 'notice-success' ) === false, true );
 sws_test_assert_equals( 'no_api_key -> error notice, not success', strpos( sws_format_run_notice( array( 'status' => 'no_api_key' ), false ), 'notice-success' ) === false, true );
+sws_test_assert_equals( 'lock_error -> error notice, not success', strpos( sws_format_run_notice( array( 'status' => 'lock_error' ), false ), 'notice-error' ) !== false, true );
+sws_test_assert_equals( 'lock_error is never shown as success', strpos( sws_format_run_notice( array( 'status' => 'lock_error' ), false ), 'notice-success' ) === false, true );
+sws_test_assert_equals( 'PHP null result -> error, not success (the actual #26-merge-conflict bug)', strpos( sws_format_run_notice( null, false ), 'notice-success' ) === false, true );
+sws_test_assert_equals( 'empty array (no status key at all) -> error, not success', strpos( sws_format_run_notice( array(), false ), 'notice-success' ) === false, true );
+sws_test_assert_equals( 'unknown/unexpected status string -> error, not success', strpos( sws_format_run_notice( array( 'status' => 'something_nobody_wrote_a_branch_for' ), false ), 'notice-success' ) === false, true );
+
+echo "\n=== sws_handle_manual_run() end-to-end: an API error never shows the success notice ===\n";
+// Exercises the actual admin POST handler (not just the formatter) with a
+// real nonce, a real admin user, and a stub Stripe client that fails —
+// captures what admin_notices actually echoes, the same code path a real
+// "Sync now" click goes through.
+$admin_id = 1; // the WP install's default admin user.
+$previous_user = get_current_user_id();
+wp_set_current_user( $admin_id );
+$_POST['sws_action']       = 'run_now';
+$_POST['sws_run_now_nonce'] = wp_create_nonce( 'sws_run_now' );
+$failing_client = new class extends SWS_Stripe_Client {
+	public function __construct() {}
+	public function list_active_products() {
+		return new WP_Error( 'stripe_error', 'Invalid API Key provided (simulated failure for this test).' );
+	}
+};
+$inject_failure = function () use ( $failing_client ) {
+	return $failing_client;
+};
+add_filter( 'sws_stripe_client', $inject_failure );
+if ( empty( get_option( SWS_OPTION_API_KEY ) ) ) {
+	update_option( SWS_OPTION_API_KEY, 'test-placeholder-not-a-real-key' );
+}
+sws_handle_manual_run();
+ob_start();
+do_action( 'admin_notices' );
+$notice_html = ob_get_clean();
+remove_filter( 'sws_stripe_client', $inject_failure );
+unset( $_POST['sws_action'], $_POST['sws_run_now_nonce'] );
+wp_set_current_user( $previous_user );
+sws_test_assert_equals( 'handler-level: API error never shows notice-success', strpos( $notice_html, 'notice-success' ) === false, true );
+sws_test_assert_equals( 'handler-level: API error shows notice-error', strpos( $notice_html, 'notice-error' ) !== false, true );
 
 echo "\n=== sync lock name is scoped to this site's DB name + table prefix ===\n";
 global $wpdb;

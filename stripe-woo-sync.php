@@ -521,8 +521,18 @@ function sws_render_tab_sync() {
  * @return string HTML for a single <div class="notice..."> element.
  */
 function sws_format_run_notice( $result, $is_dry_run ) {
-	$status = $result['status'] ?? 'success';
+	// Default-to-success was the bug: a missing/unknown/NULL status now
+	// falls through to a generic error notice instead of silently being
+	// treated as success — "nothing ran" must never look the same as
+	// "it ran and worked".
+	$status = is_array( $result ) ? ( $result['status'] ?? null ) : null;
 
+	if ( 'success' === $status ) {
+		if ( $is_dry_run ) {
+			return '<div class="notice notice-success"><p>Dry run complete — nothing was changed, see the preview above.</p></div>';
+		}
+		return '<div class="notice notice-success"><p>Stripe sync executed manually.</p></div>';
+	}
 	if ( 'already_running' === $status ) {
 		return '<div class="notice notice-warning"><p>Did not run — a sync is already in progress (cron or another manual trigger). Try again shortly.</p></div>';
 	}
@@ -532,13 +542,14 @@ function sws_format_run_notice( $result, $is_dry_run ) {
 	if ( 'woocommerce_inactive' === $status ) {
 		return '<div class="notice notice-error"><p>Did not run — WooCommerce is not active.</p></div>';
 	}
+	if ( 'lock_error' === $status ) {
+		return '<div class="notice notice-error"><p>Did not run — the database lock could not be acquired (check the DB connection).</p></div>';
+	}
 	if ( 'error' === $status ) {
-		return '<div class="notice notice-error"><p>' . ( $is_dry_run ? 'Dry run' : 'Sync' ) . ' FAILED and changed nothing: ' . esc_html( $result['error'] ?? 'unknown error' ) . '</p></div>';
+		return '<div class="notice notice-error"><p>' . ( $is_dry_run ? 'Dry run' : 'Sync' ) . ' FAILED and changed nothing: ' . esc_html( is_array( $result ) ? ( $result['error'] ?? 'unknown error' ) : 'unknown error' ) . '</p></div>';
 	}
-	if ( $is_dry_run ) {
-		return '<div class="notice notice-success"><p>Dry run complete — nothing was changed, see the preview above.</p></div>';
-	}
-	return '<div class="notice notice-success"><p>Stripe sync executed manually.</p></div>';
+	// Any other/unknown/missing status — never assume success.
+	return '<div class="notice notice-error"><p>Did not complete — unexpected result' . ( is_array( $result ) && isset( $result['status'] ) ? ' (' . esc_html( $result['status'] ) . ')' : '' ) . '. Check the Log tab.</p></div>';
 }
 
 /**
