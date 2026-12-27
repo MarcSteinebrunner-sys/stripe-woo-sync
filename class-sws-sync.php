@@ -117,7 +117,10 @@ class SWS_Sync {
 
 		$this->log( 'Sync started' . ( $this->dry_run ? ' (DRY RUN)' : '' ) . " (trigger: {$trigger})." );
 
-		$client   = new SWS_Stripe_Client( $api_key );
+		// Filterable so tests can inject a stubbed client instead of a real
+		// Stripe network call — see tests/run-tests.php, which exercises
+		// this through the full run() path, not just individual methods.
+		$client   = apply_filters( 'sws_stripe_client', new SWS_Stripe_Client( $api_key ), $api_key );
 		$products = $client->list_active_products();
 
 		// CRITICAL: an API error (revoked key, network issue, Stripe outage)
