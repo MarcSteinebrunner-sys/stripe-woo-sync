@@ -514,8 +514,48 @@ function sws_render_tab_sync() {
 }
 
 /**
+ * Build the right admin notice for a sync result returned by SWS_Sync::run().
+ *
+ * @param array|null $result
+ * @param bool       $is_dry_run
+ * @return string HTML for a single <div class="notice..."> element.
+ */
+function sws_format_run_notice( $result, $is_dry_run ) {
+	// Default-to-success was the bug: a missing/unknown/NULL status now
+	// falls through to a generic error notice instead of silently being
+	// treated as success — "nothing ran" must never look the same as
+	// "it ran and worked".
+	$status = is_array( $result ) ? ( $result['status'] ?? null ) : null;
+
+	if ( 'success' === $status ) {
+		if ( $is_dry_run ) {
+			return '<div class="notice notice-success"><p>Dry run complete — nothing was changed, see the preview above.</p></div>';
+		}
+		return '<div class="notice notice-success"><p>Stripe sync executed manually.</p></div>';
+	}
+	if ( 'already_running' === $status ) {
+		return '<div class="notice notice-warning"><p>Did not run — a sync is already in progress (cron or another manual trigger). Try again shortly.</p></div>';
+	}
+	if ( 'no_api_key' === $status ) {
+		return '<div class="notice notice-error"><p>Did not run — no Stripe API key is configured yet (Connection tab).</p></div>';
+	}
+	if ( 'woocommerce_inactive' === $status ) {
+		return '<div class="notice notice-error"><p>Did not run — WooCommerce is not active.</p></div>';
+	}
+	if ( 'lock_error' === $status ) {
+		return '<div class="notice notice-error"><p>Did not run — the database lock could not be acquired (check the DB connection).</p></div>';
+	}
+	if ( 'error' === $status ) {
+		return '<div class="notice notice-error"><p>' . ( $is_dry_run ? 'Dry run' : 'Sync' ) . ' FAILED and changed nothing: ' . esc_html( is_array( $result ) ? ( $result['error'] ?? 'unknown error' ) : 'unknown error' ) . '</p></div>';
+	}
+	// Any other/unknown/missing status — never assume success.
+	return '<div class="notice notice-error"><p>Did not complete — unexpected result' . ( is_array( $result ) && isset( $result['status'] ) ? ' (' . esc_html( $result['status'] ) . ')' : '' ) . '. Check the Log tab.</p></div>';
+}
+
+/**
  * Handle the "Sync now" / "Dry run" buttons (manual triggers, bypassing
- * the cron schedule).
+ * the cron schedule). The admin notice reflects the ACTUAL result (success,
+ * error, lock already held, etc.) instead of always claiming success.
  */
 function sws_handle_manual_run() {
 	if ( ! current_user_can( 'manage_woocommerce' ) || ! isset( $_POST['sws_action'] ) ) {
@@ -526,19 +566,19 @@ function sws_handle_manual_run() {
 		&& isset( $_POST['sws_run_now_nonce'] )
 		&& wp_verify_nonce( $_POST['sws_run_now_nonce'], 'sws_run_now' )
 	) {
-		$sync = new SWS_Sync();
-		$sync->run( 'manual', false );
-		add_action( 'admin_notices', function () {
-			echo '<div class="notice notice-success"><p>Stripe sync executed manually.</p></div>';
+		$sync   = new SWS_Sync();
+		$result = $sync->run( 'manual', false );
+		add_action( 'admin_notices', function () use ( $result ) {
+			echo sws_format_run_notice( $result, false );
 		} );
 	} elseif ( 'dry_run' === $_POST['sws_action']
 		&& isset( $_POST['sws_dry_run_nonce'] )
 		&& wp_verify_nonce( $_POST['sws_dry_run_nonce'], 'sws_dry_run' )
 	) {
-		$sync = new SWS_Sync();
-		$sync->run( 'manual', true );
-		add_action( 'admin_notices', function () {
-			echo '<div class="notice notice-success"><p>Dry run complete — nothing was changed, see the preview above.</p></div>';
+		$sync   = new SWS_Sync();
+		$result = $sync->run( 'manual', true );
+		add_action( 'admin_notices', function () use ( $result ) {
+			echo sws_format_run_notice( $result, true );
 		} );
 	}
 }
