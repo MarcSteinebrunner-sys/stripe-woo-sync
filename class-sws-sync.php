@@ -48,9 +48,24 @@ class SWS_Sync {
 
 	const BUTTON_LABEL = 'Buy now';
 
-	/** MySQL GET_LOCK() name + timeout (seconds, 0 = don't block/wait). */
-	const LOCK_NAME    = 'sws_sync_lock';
+	/** MySQL GET_LOCK() timeout (seconds, 0 = don't block/wait). */
 	const LOCK_TIMEOUT = 0;
+
+	/**
+	 * MySQL GET_LOCK() names are server-wide, not scoped to one database —
+	 * two separate shops (or two sites in a multisite) on the same MySQL
+	 * server would otherwise block each other's sync under a shared literal
+	 * lock name, with the run silently skipped and no visible message about
+	 * why. Scope the name to this site's actual DB name + table prefix,
+	 * hashed down so it always fits MySQL's 64-character GET_LOCK() name
+	 * limit regardless of how long those happen to be.
+	 *
+	 * @return string
+	 */
+	private function get_lock_name() {
+		global $wpdb;
+		return 'sws_sync_' . substr( md5( $wpdb->dbname . '|' . $wpdb->prefix ), 0, 24 );
+	}
 
 	/**
 	 * Never archive more than this fraction of previously-published synced
@@ -87,9 +102,18 @@ class SWS_Sync {
 	public function run( $trigger = 'cron', $dry_run = false, $bypass_archive_cap = false ) {
 		global $wpdb;
 
-		$got_lock = (int) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', self::LOCK_NAME, self::LOCK_TIMEOUT ) );
-		if ( 1 !== $got_lock ) {
-			$this->log( 'A sync is already running (or the lock could not be acquired) — skipping this trigger.' );
+		$lock_name = $this->get_lock_name();
+		$lock_result = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', $lock_name, self::LOCK_TIMEOUT ) );
+
+		if ( null === $lock_result ) {
+			// GET_LOCK() itself errored (e.g. lost DB connection) — distinct
+			// from "someone else is already running a sync" (which returns
+			// the string '0', not NULL).
+			$this->log( 'Could not acquire the sync lock — GET_LOCK() itself failed (check the DB connection). Skipping this run.' );
+			return;
+		}
+		if ( '1' !== $lock_result ) {
+			$this->log( 'A sync is already running (another process holds the lock) — skipping this trigger.' );
 			return;
 		}
 
@@ -98,7 +122,7 @@ class SWS_Sync {
 		try {
 			$this->run_locked( $trigger, $bypass_archive_cap );
 		} finally {
-			$wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', self::LOCK_NAME ) );
+			$wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) );
 		}
 	}
 
