@@ -4,7 +4,21 @@
  * products, each pointing at a Stripe Payment Link (no WooCommerce
  * checkout/cart involved — same pattern used on the existing shop).
  *
- * Hardened across two security/QA review rounds:
+ * v0.3.0 additions (Phase 1 of the feature roadmap):
+ * - Stores recurring.interval/interval_count so the price display can show
+ *   "/ month", "every 3 months" etc. (one-time prices are unaffected).
+ * - Optional metadata filter ("only sync products flagged in Stripe") — off
+ *   by default, so existing installs behave exactly as before unless this
+ *   is explicitly turned on. Non-matching products are counted separately
+ *   (`filtered_out`), never reported as an error.
+ * - Dry-run mode: computes the exact same create/update/archive/skip
+ *   decisions as a real run WITHOUT calling WooCommerce's save() or any
+ *   Stripe write endpoint (payment link create/reactivate/deactivate).
+ * - A rolling log of the last N runs (timestamp, trigger, counts, error)
+ *   plus an optional email alert after N consecutive failures (not one
+ *   email per failed run).
+ *
+ * Still true from the prior two hardening rounds:
  * - Aborts cleanly (changes nothing) on a Stripe API error or an
  *   implausibly-empty product list, instead of archiving the whole shop.
  * - Uses WC_Product_External (always re-instantiated as that type, even if
@@ -16,15 +30,12 @@
  * - Only (re)publishes a product the sync itself previously archived, and
  *   only ever acts on a product that is CURRENTLY 'publish' — a manual
  *   private/trash is left alone forever, not just "mostly" respected.
- * - Payment Links are tracked per distinct price (not just "the current
- *   one"), so reverting A -> B -> A reactivates the original link instead
- *   of hitting Stripe's idempotency-key cache and getting back a stale,
- *   still-deactivated object.
- * - Price and payment-link updates are applied together or not at all for
- *   a given product, so a failed link step never leaves a new price next
- *   to an old link (or vice versa).
- * - A real MySQL-level lock (GET_LOCK) instead of a transient, which is
- *   not atomic against two truly simultaneous requests.
+ * - Payment Links are tracked per distinct price, so reverting A -> B -> A
+ *   reactivates the original link instead of hitting Stripe's
+ *   idempotency-key cache and getting back a stale, deactivated object.
+ * - Price and payment-link updates are applied together or not at all.
+ * - A real MySQL-level lock (GET_LOCK), atomic even under concurrent
+ *   requests (needed now more than ever once webhooks land in Phase 2).
  */
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -47,16 +58,33 @@ class SWS_Sync {
 	 * means something is wrong upstream (wrong/misconfigured Stripe
 	 * account, a key with the wrong permissions, a bug) rather than a
 	 * genuine "the merchant deleted most of their catalog" event.
+	 *
+	 * NOT applied when $bypass_archive_cap is explicitly set (used by the
+	 * one deliberate, admin-confirmed "apply metadata filter now" action —
+	 * see sws_handle_apply_filter() in the main plugin file).
 	 */
 	const MAX_ARCHIVE_FRACTION = 0.5;
 
-	/** @var string Set right before returning 'skipped', read by run(). */
+	const MAX_LOG_ENTRIES          = 20;
+	const FAILURE_ALERT_THRESHOLD  = 3;
+
+	/** @var string Set right before returning 'skipped', read by run_locked(). */
 	private $last_skip_reason = '';
 
+	/** @var bool Current run's dry-run flag, read by every mutating helper. */
+	private $dry_run = false;
+
 	/**
-	 * Entry point, called by the cron hook (or the manual "Sync now" button).
+	 * Entry point, called by the cron hook, the manual "Sync now"/"Dry run"
+	 * buttons, or the key-change auto-trigger.
+	 *
+	 * @param string $trigger             'cron'|'manual'|'key_change'|'dry_run'|'apply_filter'
+	 * @param bool   $dry_run             Compute results without writing anything.
+	 * @param bool   $bypass_archive_cap  Skip the MAX_ARCHIVE_FRACTION safety
+	 *                                    check — only for an explicit,
+	 *                                    admin-confirmed one-off action.
 	 */
-	public function run() {
+	public function run( $trigger = 'cron', $dry_run = false, $bypass_archive_cap = false ) {
 		global $wpdb;
 
 		$got_lock = (int) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', self::LOCK_NAME, self::LOCK_TIMEOUT ) );
@@ -65,14 +93,16 @@ class SWS_Sync {
 			return;
 		}
 
+		$this->dry_run = $dry_run;
+
 		try {
-			$this->run_locked();
+			$this->run_locked( $trigger, $bypass_archive_cap );
 		} finally {
 			$wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', self::LOCK_NAME ) );
 		}
 	}
 
-	private function run_locked() {
+	private function run_locked( $trigger, $bypass_archive_cap ) {
 		$api_key = sws_get_stripe_api_key();
 
 		if ( empty( $api_key ) ) {
@@ -85,7 +115,7 @@ class SWS_Sync {
 			return;
 		}
 
-		$this->log( 'Sync started.' );
+		$this->log( 'Sync started' . ( $this->dry_run ? ' (DRY RUN)' : '' ) . " (trigger: {$trigger})." );
 
 		$client   = new SWS_Stripe_Client( $api_key );
 		$products = $client->list_active_products();
@@ -94,22 +124,33 @@ class SWS_Sync {
 		// must NOT be treated as "the shop now has zero/fewer products".
 		// Abort the entire run, change nothing, and surface the error.
 		if ( is_wp_error( $products ) ) {
-			$this->log( 'Aborting sync — Stripe API error: ' . $products->get_error_message() );
-			update_option( SWS_OPTION_LAST_RESULT, array(
-				'timestamp' => time(),
-				'error'     => $products->get_error_message(),
-			) );
+			$this->finish_run( $trigger, array( 'error' => $products->get_error_message() ) );
 			return;
 		}
 
+		$filter_enabled = (bool) get_option( SWS_OPTION_FILTER_ENABLED, false );
+		$matching       = array();
+		$filtered_out   = 0;
+
+		foreach ( $products as $stripe_product ) {
+			if ( $filter_enabled && ! $this->matches_metadata_filter( $stripe_product ) ) {
+				$filtered_out++;
+				continue;
+			}
+			$matching[] = $stripe_product;
+		}
+
 		$previously_published_count = $this->count_previously_synced_published();
+
+		// A filtered-out product count never counts as a "catalog shrank
+		// unexpectedly" signal — that's an intentional config choice, not a
+		// misconfigured account. The zero-products guard only fires when
+		// NOTHING came back from Stripe at all (truly empty/wrong account),
+		// not when the filter legitimately narrows an otherwise non-empty
+		// catalog down to zero matches.
 		if ( 0 === count( $products ) && $previously_published_count > 0 ) {
 			$message = "Stripe returned ZERO active products, but {$previously_published_count} product(s) are currently published from a previous sync. This looks like a misconfigured key/account rather than a real catalog change — aborting without archiving anything.";
-			$this->log( $message );
-			update_option( SWS_OPTION_LAST_RESULT, array(
-				'timestamp' => time(),
-				'error'     => $message,
-			) );
+			$this->finish_run( $trigger, array( 'error' => $message ) );
 			return;
 		}
 
@@ -119,7 +160,7 @@ class SWS_Sync {
 		$seen_stripe_ids = array();
 		$skipped_items   = array();
 
-		foreach ( $products as $stripe_product ) {
+		foreach ( $matching as $stripe_product ) {
 			$seen_stripe_ids[] = $stripe_product['id'];
 			try {
 				$result = $this->upsert_woocommerce_product( $stripe_product, $client );
@@ -146,28 +187,136 @@ class SWS_Sync {
 			}
 		}
 
-		update_option( SWS_OPTION_SKIPPED, $skipped_items );
+		if ( ! $this->dry_run ) {
+			update_option( SWS_OPTION_SKIPPED, $skipped_items );
+		}
 
-		$archived = $this->archive_removed_products( $seen_stripe_ids, $previously_published_count );
+		$archived = $this->archive_removed_products( $seen_stripe_ids, $previously_published_count, $bypass_archive_cap );
 
-		$summary = array(
-			'timestamp' => time(),
-			'fetched'   => count( $products ),
-			'created'   => $created,
-			'updated'   => $updated,
-			'skipped'   => $skipped,
-			'archived'  => $archived,
-		);
-		update_option( SWS_OPTION_LAST_RESULT, $summary );
-
-		$this->log( sprintf(
-			'Sync finished. %d fetched, %d created, %d updated, %d skipped, %d archived.',
-			count( $products ),
-			$created,
-			$updated,
-			$skipped,
-			$archived
+		$this->finish_run( $trigger, array(
+			'fetched'      => count( $products ),
+			'filtered_out' => $filtered_out,
+			'created'      => $created,
+			'updated'      => $updated,
+			'skipped'      => $skipped,
+			'archived'     => $archived,
 		) );
+	}
+
+	/**
+	 * Common tail for every run: persist the result (real vs. dry-run get
+	 * their own separate option so a preview never clobbers the last REAL
+	 * result), append to the rolling run log, and handle the
+	 * consecutive-failure email alert.
+	 *
+	 * @param string $trigger
+	 * @param array  $data Either array('error' => string) or the full
+	 *                     counts array (fetched/filtered_out/created/...).
+	 */
+	private function finish_run( $trigger, $data ) {
+		$is_error = isset( $data['error'] );
+		$entry    = array_merge(
+			array(
+				'timestamp' => time(),
+				'trigger'   => $trigger,
+				'dry_run'   => $this->dry_run,
+			),
+			$data
+		);
+
+		if ( $is_error ) {
+			$this->log( 'Aborting sync — ' . $data['error'] );
+		} else {
+			$this->log( sprintf(
+				'Sync finished. %d fetched, %d filtered out, %d created, %d updated, %d skipped, %d archived.',
+				$data['fetched'],
+				$data['filtered_out'],
+				$data['created'],
+				$data['updated'],
+				$data['skipped'],
+				$data['archived']
+			) );
+		}
+
+		if ( $this->dry_run ) {
+			update_option( SWS_OPTION_DRY_RUN_RESULT, $entry );
+			// Dry runs are informational previews, not real sync attempts —
+			// they don't count toward the consecutive-failure alert and
+			// aren't persisted to SWS_OPTION_LAST_RESULT (which drives the
+			// "last REAL run" summary shown in the Sync tab).
+			$this->append_run_log( $entry );
+			return;
+		}
+
+		update_option( SWS_OPTION_LAST_RESULT, $entry );
+		$this->append_run_log( $entry );
+		$this->handle_failure_alert( $is_error );
+	}
+
+	/**
+	 * @param array $entry
+	 */
+	private function append_run_log( $entry ) {
+		$log   = get_option( SWS_OPTION_RUN_LOG, array() );
+		$log[] = $entry;
+		if ( count( $log ) > self::MAX_LOG_ENTRIES ) {
+			$log = array_slice( $log, -1 * self::MAX_LOG_ENTRIES );
+		}
+		update_option( SWS_OPTION_RUN_LOG, $log );
+	}
+
+	/**
+	 * Tracks consecutive REAL-run failures (dry runs never reach this) and
+	 * sends ONE email once the threshold is crossed — not one email per
+	 * failed run, which would be noise for a recurring Stripe outage.
+	 * Resets to zero on the next success so a later renewed failure streak
+	 * alerts again.
+	 *
+	 * @param bool $is_error
+	 */
+	private function handle_failure_alert( $is_error ) {
+		$count = (int) get_option( SWS_OPTION_CONSECUTIVE_FAILURES, 0 );
+
+		if ( ! $is_error ) {
+			if ( $count > 0 ) {
+				update_option( SWS_OPTION_CONSECUTIVE_FAILURES, 0 );
+			}
+			return;
+		}
+
+		$count++;
+		update_option( SWS_OPTION_CONSECUTIVE_FAILURES, $count );
+
+		if ( $count === self::FAILURE_ALERT_THRESHOLD && get_option( SWS_OPTION_ALERT_EMAIL_ENABLED, false ) ) {
+			$to = get_option( SWS_OPTION_ALERT_EMAIL_TO, '' );
+			if ( empty( $to ) ) {
+				$to = get_option( 'admin_email' );
+			}
+			$last = get_option( SWS_OPTION_LAST_RESULT, array() );
+			$error_message = $last['error'] ?? 'unknown error';
+			// Never include the API key/webhook secret here — $error_message
+			// comes from Stripe's own error response text, which does not
+			// echo back credentials, but double-guard anyway by never
+			// touching sws_get_stripe_api_key()/webhook-secret getters in
+			// this code path at all.
+			wp_mail(
+				$to,
+				'[Stripe WooCommerce Sync] 3 sync runs in a row have failed',
+				"The Stripe WooCommerce Sync plugin has failed {$count} times in a row.\n\nMost recent error:\n{$error_message}\n\nCheck WooCommerce > Stripe Sync > Sync for details. This alert won't repeat until the next success resets the counter."
+			);
+		}
+	}
+
+	/**
+	 * @param array $stripe_product
+	 * @return bool True if it should be synced (filter disabled counts as
+	 *              "always true", callers only invoke this when enabled).
+	 */
+	private function matches_metadata_filter( $stripe_product ) {
+		$key   = get_option( SWS_OPTION_FILTER_KEY, 'sync_to_woo' );
+		$value = get_option( SWS_OPTION_FILTER_VALUE, 'true' );
+		$actual = $stripe_product['metadata'][ $key ] ?? null;
+		return null !== $actual && 0 === strcasecmp( (string) $actual, (string) $value );
 	}
 
 	/**
@@ -193,23 +342,23 @@ class SWS_Sync {
 
 	/**
 	 * Any previously-synced WC product whose Stripe product is no longer in
-	 * the active list (deactivated or deleted on Stripe's side) gets set to
-	 * draft AND flagged `_sws_archived_by_sync = yes`, so a LATER run knows
-	 * it is safe to auto-republish if the product reappears. ONLY products
-	 * that are CURRENTLY 'publish' are touched at all — this query itself
-	 * is scoped to post_status=publish, so a product an admin already set
-	 * to private/draft/trash is never looked at here, let alone modified.
+	 * the active (and filter-matching) list gets set to draft AND flagged
+	 * `_sws_archived_by_sync = yes`, so a LATER run knows it is safe to
+	 * auto-republish if the product reappears. ONLY products that are
+	 * CURRENTLY 'publish' are touched at all.
 	 *
 	 * A safety cap (MAX_ARCHIVE_FRACTION) refuses to archive more than half
-	 * of the previously-published set in one run; if that would be
-	 * exceeded, nothing is archived and the run is flagged instead (same
-	 * reasoning as the all-zero-products guard in run_locked()).
+	 * of the previously-published set in one run, UNLESS $bypass_cap is
+	 * true (the one explicit, admin-confirmed "apply metadata filter now"
+	 * action deliberately opts out of this, since the admin already saw
+	 * and confirmed the exact count beforehand).
 	 *
 	 * @param array $seen_stripe_ids Stripe product IDs seen in THIS run.
 	 * @param int   $previously_published_count
-	 * @return int Number of products archived.
+	 * @param bool  $bypass_cap
+	 * @return int Number of products archived (or that WOULD be, in a dry run).
 	 */
-	private function archive_removed_products( $seen_stripe_ids, $previously_published_count ) {
+	private function archive_removed_products( $seen_stripe_ids, $previously_published_count, $bypass_cap = false ) {
 		$query = new WP_Query( array(
 			'post_type'      => 'product',
 			'post_status'    => 'publish',
@@ -231,16 +380,21 @@ class SWS_Sync {
 			}
 		}
 
-		if ( $previously_published_count > 0
+		if ( ! $bypass_cap
+			&& $previously_published_count > 0
 			&& count( $to_archive ) / $previously_published_count > self::MAX_ARCHIVE_FRACTION
 		) {
 			$this->log( sprintf(
-				'Refusing to archive %d of %d previously-published products in one run (over the %.0f%% safety cap) — leaving them untouched. Check the Stripe account/key if this many products are genuinely gone.',
+				'Refusing to archive %d of %d previously-published products in one run (over the %.0f%% safety cap) — leaving them untouched. Check the Stripe account/key if this many products are genuinely gone, or use "Apply filter now" (which bypasses this cap after an explicit confirmation) if this is from intentionally enabling the metadata filter.',
 				count( $to_archive ),
 				$previously_published_count,
 				self::MAX_ARCHIVE_FRACTION * 100
 			) );
 			return 0;
+		}
+
+		if ( $this->dry_run ) {
+			return count( $to_archive ); // report what WOULD happen, touch nothing
 		}
 
 		foreach ( $to_archive as $post_id ) {
@@ -254,9 +408,66 @@ class SWS_Sync {
 	 * @param int $post_id
 	 */
 	private function archive_single_product( $post_id ) {
+		if ( $this->dry_run ) {
+			return;
+		}
 		wp_update_post( array( 'ID' => $post_id, 'post_status' => 'draft' ) );
 		update_post_meta( $post_id, '_sws_archived_by_sync', 'yes' );
 		$this->log( "Archived WC product #{$post_id}." );
+	}
+
+	/**
+	 * Preview how many currently-published synced products would be
+	 * archived if the metadata filter were applied right now — used by the
+	 * admin UI's confirmation step BEFORE the filter setting is actually
+	 * turned on/applied. Entirely read-only (one Stripe list call, no
+	 * WooCommerce writes), safe to call at any time.
+	 *
+	 * @param SWS_Stripe_Client $client
+	 * @param string            $key
+	 * @param string            $value
+	 * @return array|WP_Error array('matching' => int, 'would_archive' => int, 'total_published' => int)
+	 */
+	public function preview_filter_impact( $client, $key, $value ) {
+		$products = $client->list_active_products();
+		if ( is_wp_error( $products ) ) {
+			return $products;
+		}
+
+		$matching_ids = array();
+		foreach ( $products as $stripe_product ) {
+			$actual = $stripe_product['metadata'][ $key ] ?? null;
+			if ( null !== $actual && 0 === strcasecmp( (string) $actual, (string) $value ) ) {
+				$matching_ids[] = $stripe_product['id'];
+			}
+		}
+
+		$query = new WP_Query( array(
+			'post_type'      => 'product',
+			'post_status'    => 'publish',
+			'posts_per_page' => -1,
+			'fields'         => 'ids',
+			'meta_query'     => array(
+				array(
+					'key'     => '_sws_stripe_product_id',
+					'compare' => 'EXISTS',
+				),
+			),
+		) );
+
+		$would_archive = 0;
+		foreach ( $query->posts as $post_id ) {
+			$stripe_id = get_post_meta( $post_id, '_sws_stripe_product_id', true );
+			if ( ! in_array( $stripe_id, $matching_ids, true ) ) {
+				$would_archive++;
+			}
+		}
+
+		return array(
+			'matching'        => count( $matching_ids ),
+			'would_archive'   => $would_archive,
+			'total_published' => count( $query->posts ),
+		);
 	}
 
 	/**
@@ -264,6 +475,12 @@ class SWS_Sync {
 	 * Stripe product, via WC_Product_External (not raw wp_insert_post +
 	 * meta) so WooCommerce's own price lookup table / sorting / caching
 	 * all stay consistent. Matching key: post meta `_sws_stripe_product_id`.
+	 *
+	 * In dry-run mode, every decision below (create vs. update vs. skip,
+	 * archive-or-not, price/link resolution outcome) is computed exactly
+	 * the same way — only the actual WRITES (product->save(), post meta,
+	 * Stripe payment-link create/reactivate/deactivate, image download)
+	 * are skipped.
 	 *
 	 * @param array             $stripe_product
 	 * @param SWS_Stripe_Client $client
@@ -298,7 +515,7 @@ class SWS_Sync {
 			// brand-new product that was simply never valid to begin with.
 			if ( $currently_live ) {
 				$this->archive_single_product( $existing_id );
-				$reason .= ' Existing product archived.';
+				$reason .= $this->dry_run ? ' Existing product would be archived.' : ' Existing product archived.';
 			} elseif ( ! $is_new ) {
 				$reason .= ' Existing product left untouched (already not published).';
 			} else {
@@ -310,7 +527,9 @@ class SWS_Sync {
 			return 'skipped';
 		}
 
-		$is_recurring = ! empty( $default_price['recurring'] );
+		$is_recurring     = ! empty( $default_price['recurring'] );
+		$recurring_interval       = $is_recurring ? ( $default_price['recurring']['interval'] ?? '' ) : '';
+		$recurring_interval_count = $is_recurring ? ( (int) ( $default_price['recurring']['interval_count'] ?? 1 ) ) : 1;
 
 		// Always re-instantiate as WC_Product_External, even for an
 		// existing post — if an admin manually changed the product type
@@ -321,6 +540,8 @@ class SWS_Sync {
 		// and calling save() both self-heals the type back to External
 		// (WooCommerce's own data store re-applies the product_type term
 		// based on get_type() on save) and makes this call always safe.
+		// In dry-run mode we still construct it (read-only: pulls current
+		// data) but never call save() on it.
 		$product = new WC_Product_External( $is_new ? 0 : $existing_id );
 
 		$product->set_name( sanitize_text_field( $stripe_product['name'] ) );
@@ -362,6 +583,14 @@ class SWS_Sync {
 		$product->set_price( $price_decimal );
 		$product->set_product_url( $link['url'] );
 
+		if ( $this->dry_run ) {
+			// Everything above (including resolve_payment_link()) was
+			// purely a read/simulate pass; nothing to save, and we already
+			// know create-vs-update from $is_new.
+			$this->log( ( $is_new ? 'Would create' : 'Would update' ) . " WC product for Stripe product {$stripe_id} (dry run)." );
+			return $is_new ? 'created' : 'updated';
+		}
+
 		$product_id = $product->save();
 
 		if ( ! $product_id ) {
@@ -377,6 +606,8 @@ class SWS_Sync {
 		update_post_meta( $product_id, '_sws_stripe_product_id', $stripe_id );
 		update_post_meta( $product_id, '_sws_stripe_price_id', $default_price['id'] );
 		update_post_meta( $product_id, '_sws_stripe_price_recurring', $is_recurring ? 'yes' : 'no' );
+		update_post_meta( $product_id, '_sws_recurring_interval', $recurring_interval );
+		update_post_meta( $product_id, '_sws_recurring_interval_count', $recurring_interval_count );
 		update_post_meta( $product_id, '_sws_payment_links_by_price', $link['links_by_price'] );
 		update_post_meta( $product_id, '_sws_payment_link_url', $link['url'] );
 
@@ -430,19 +661,17 @@ class SWS_Sync {
 	 * return the old (deactivated) link object rather than a fresh, active
 	 * one.
 	 *
-	 * Returns a result bundle instead of writing post meta itself — for a
-	 * brand-new product there IS no post id yet at the point this needs to
-	 * run (the payment link must be resolved before the price is set and
-	 * the product saved, so a failed link step never leaves a new price
-	 * sitting next to an old/no link). The caller persists everything in
-	 * this bundle once the real product id is known, for both the new and
-	 * existing cases alike.
+	 * In dry-run mode, no Stripe write call is made at all — the outcome
+	 * (would-create / would-reactivate / would-reuse) is inferred purely
+	 * from existing post meta, and a placeholder URL is returned so the
+	 * rest of upsert_woocommerce_product()'s logic still has something to
+	 * work with without needing its own dry-run branch for this part.
 	 *
 	 * @param int                $existing_product_id 0 for a not-yet-created product.
 	 * @param string             $stripe_id
 	 * @param array              $default_price
 	 * @param SWS_Stripe_Client  $client
-	 * @return array|false array('url', 'link_id', 'links_by_price', 'deactivate' => link_id|null), or false if this step failed.
+	 * @return array|false array('url', 'links_by_price', 'deactivate' => link_id|null), or false if this step failed.
 	 */
 	private function resolve_payment_link( $existing_product_id, $stripe_id, $default_price, $client ) {
 		$price_id          = $default_price['id'];
@@ -450,6 +679,21 @@ class SWS_Sync {
 		$current_price_id  = $existing_product_id ? get_post_meta( $existing_product_id, '_sws_stripe_price_id', true ) : '';
 		$price_changed     = $current_price_id !== $price_id;
 		$to_deactivate     = null;
+
+		if ( $this->dry_run ) {
+			if ( isset( $links_by_price[ $price_id ] ) ) {
+				$url = $price_changed
+					? '[dry run] would reactivate existing Payment Link for this price'
+					: ( get_post_meta( $existing_product_id, '_sws_payment_link_url', true ) ?: '[dry run] would reuse existing Payment Link' );
+			} else {
+				$url = '[dry run] would create a new Payment Link';
+			}
+			return array(
+				'url'            => $url,
+				'links_by_price' => $links_by_price,
+				'deactivate'     => null,
+			);
+		}
 
 		// Retry any deactivation that failed on a previous run before
 		// doing anything else — otherwise a transient failure here means
@@ -623,7 +867,8 @@ class SWS_Sync {
 
 	/**
 	 * Minimal logging helper — writes to the WordPress debug log when
-	 * WP_DEBUG_LOG is enabled, prefixed so it's easy to grep.
+	 * WP_DEBUG_LOG is enabled, prefixed so it's easy to grep. Never passed
+	 * an API key or webhook secret anywhere in this class.
 	 *
 	 * @param string $message
 	 */

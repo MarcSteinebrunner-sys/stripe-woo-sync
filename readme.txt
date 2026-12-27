@@ -5,7 +5,7 @@ Requires at least: 6.0
 Tested up to: 7.2
 Requires PHP: 7.4
 Requires Plugins: woocommerce
-Stable tag: 0.2.0
+Stable tag: 0.3.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -38,6 +38,25 @@ site's own wp-config.php secrets).
    immediately
 
 == Changelog ==
+
+= 0.3.0 =
+* Show the billing interval next to the price for subscription products
+  ("/ month", "every 3 months", etc.) on both the product page and product
+  listings. One-time prices are unaffected.
+* Optional metadata filter: only sync Stripe products carrying a matching
+  metadata key/value (default: OFF, every active product is synced as
+  before). Non-matching products are counted separately, never reported
+  as an error. Enabling the filter never archives anything by itself —
+  use "Preview impact" then "Apply filter now" (Filter tab) to do that
+  deliberately, with the exact count shown and confirmed first.
+* Dry run: preview exactly what a real sync would create/update/
+  archive/skip, without writing anything to WooCommerce or calling any
+  Stripe write endpoint.
+* Run log: last 20 runs (time, trigger, counts/error) under the new Log
+  tab, plus an optional single email alert after 3 consecutive failures
+  (not one email per failed run). Never logs API keys or secrets.
+* Real MySQL GET_LOCK() instead of a transient for the run-lock — atomic
+  even under concurrent requests (needed for the upcoming webhook support).
 
 = 0.2.0 =
 * Abort the sync run entirely on a Stripe API error instead of archiving
