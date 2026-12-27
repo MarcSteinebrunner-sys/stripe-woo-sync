@@ -157,6 +157,10 @@ class SWS_Sync {
 			return $this->finish_run( $trigger, array( 'error' => $products->get_error_message() ) );
 		}
 
+		if ( ! $this->dry_run ) {
+			$this->retry_pending_link_deactivations( $client );
+		}
+
 		$filter_enabled = (bool) get_option( SWS_OPTION_FILTER_ENABLED, false );
 		$matching       = array();
 		$filtered_out   = 0;
@@ -219,7 +223,7 @@ class SWS_Sync {
 			update_option( SWS_OPTION_SKIPPED, $skipped_items );
 		}
 
-		$archived = $this->archive_removed_products( $seen_stripe_ids, $previously_published_count, $bypass_archive_cap );
+		$archived = $this->archive_removed_products( $seen_stripe_ids, $previously_published_count, $bypass_archive_cap, $client );
 
 		return $this->finish_run( $trigger, array(
 			'fetched'      => count( $products ),
@@ -386,12 +390,14 @@ class SWS_Sync {
 	 * action deliberately opts out of this, since the admin already saw
 	 * and confirmed the exact count beforehand).
 	 *
-	 * @param array $seen_stripe_ids Stripe product IDs seen in THIS run.
-	 * @param int   $previously_published_count
-	 * @param bool  $bypass_cap
+	 * @param array             $seen_stripe_ids Stripe product IDs seen in THIS run.
+	 * @param int               $previously_published_count
+	 * @param bool              $bypass_cap
+	 * @param SWS_Stripe_Client $client Needed to deactivate each archived
+	 *                                  product's current Payment Link.
 	 * @return int Number of products archived (or that WOULD be, in a dry run).
 	 */
-	private function archive_removed_products( $seen_stripe_ids, $previously_published_count, $bypass_cap = false ) {
+	private function archive_removed_products( $seen_stripe_ids, $previously_published_count, $bypass_cap = false, $client = null ) {
 		$query = new WP_Query( array(
 			'post_type'      => 'product',
 			'post_status'    => 'publish',
@@ -431,22 +437,98 @@ class SWS_Sync {
 		}
 
 		foreach ( $to_archive as $post_id ) {
-			$this->archive_single_product( $post_id );
+			$this->archive_single_product( $post_id, $client );
 		}
 
 		return count( $to_archive );
 	}
 
 	/**
-	 * @param int $post_id
+	 * Sets the product to draft AND deactivates its current Stripe Payment
+	 * Link, so a bookmarked/shared copy of the URL stops accepting
+	 * payments the moment the product is archived — previously only the
+	 * WooCommerce side was updated, leaving the link live indefinitely.
+	 *
+	 * A failed deactivation is flagged (`_sws_pending_deactivation_link_id`,
+	 * the same field resolve_payment_link() already retries on a product's
+	 * next real sync) AND additionally retried the next time ANY sync
+	 * runs, via retry_pending_link_deactivations() — a product that stays
+	 * archived forever (never re-synced through upsert_woocommerce_product
+	 * again) would otherwise never get another chance to retry.
+	 *
+	 * @param int                     $post_id
+	 * @param SWS_Stripe_Client|null  $client
 	 */
-	private function archive_single_product( $post_id ) {
+	private function archive_single_product( $post_id, $client = null ) {
 		if ( $this->dry_run ) {
 			return;
 		}
+
+		$link_id = $this->current_payment_link_id_for( $post_id );
+		if ( $link_id && $client ) {
+			$result = $client->deactivate_payment_link( $link_id );
+			if ( is_wp_error( $result ) ) {
+				$this->log( "Failed to deactivate Payment Link {$link_id} while archiving product #{$post_id}: " . $result->get_error_message() . ' — will retry on the next run.' );
+				update_post_meta( $post_id, '_sws_pending_deactivation_link_id', $link_id );
+			} else {
+				delete_post_meta( $post_id, '_sws_pending_deactivation_link_id' );
+			}
+			// Marks that THIS link, for THIS price, was deactivated by an
+			// archive — resolve_payment_link() checks this so a later
+			// republish at the SAME price reactivates it instead of
+			// blindly reusing the (now inactive) cached URL.
+			update_post_meta( $post_id, '_sws_payment_link_deactivated_by_sync', 'yes' );
+		}
+
 		wp_update_post( array( 'ID' => $post_id, 'post_status' => 'draft' ) );
 		update_post_meta( $post_id, '_sws_archived_by_sync', 'yes' );
 		$this->log( "Archived WC product #{$post_id}." );
+	}
+
+	/**
+	 * @param int $post_id
+	 * @return string|null The Payment Link ID for the product's CURRENT
+	 *                      price, or null if none is on record.
+	 */
+	private function current_payment_link_id_for( $post_id ) {
+		$price_id       = get_post_meta( $post_id, '_sws_stripe_price_id', true );
+		$links_by_price = (array) get_post_meta( $post_id, '_sws_payment_links_by_price', true );
+		return $price_id && isset( $links_by_price[ $price_id ] ) ? $links_by_price[ $price_id ] : null;
+	}
+
+	/**
+	 * Retries every still-pending Payment Link deactivation that a
+	 * PREVIOUS archive_single_product() call couldn't complete — covers
+	 * the case of a product that stays archived indefinitely (never goes
+	 * through upsert_woocommerce_product() again, so resolve_payment_link()'s
+	 * own retry logic never gets a chance to run for it). Called once per
+	 * sync run, before the main upsert loop.
+	 *
+	 * @param SWS_Stripe_Client $client
+	 */
+	private function retry_pending_link_deactivations( $client ) {
+		$query = new WP_Query( array(
+			'post_type'      => 'product',
+			'post_status'    => 'any',
+			'posts_per_page' => -1,
+			'fields'         => 'ids',
+			'meta_query'     => array(
+				array(
+					'key'     => '_sws_pending_deactivation_link_id',
+					'compare' => 'EXISTS',
+				),
+			),
+		) );
+		foreach ( $query->posts as $post_id ) {
+			$link_id = get_post_meta( $post_id, '_sws_pending_deactivation_link_id', true );
+			if ( ! $link_id ) {
+				continue;
+			}
+			$result = $client->deactivate_payment_link( $link_id );
+			if ( ! is_wp_error( $result ) ) {
+				delete_post_meta( $post_id, '_sws_pending_deactivation_link_id' );
+			}
+		}
 	}
 
 	/**
@@ -547,7 +629,7 @@ class SWS_Sync {
 			// hid/trashed themselves, and never do anything for a
 			// brand-new product that was simply never valid to begin with.
 			if ( $currently_live ) {
-				$this->archive_single_product( $existing_id );
+				$this->archive_single_product( $existing_id, $client );
 				$reason .= $this->dry_run ? ' Existing product would be archived.' : ' Existing product archived.';
 			} elseif ( ! $is_new ) {
 				$reason .= ' Existing product left untouched (already not published).';
@@ -759,17 +841,25 @@ class SWS_Sync {
 				$url = $result['url'];
 			} else {
 				// Nothing changed since last run — the URL we already
-				// have on file for this price is still correct. Only
-				// fall back to an API call (reactivate is a safe no-op
-				// if it's already active) if that meta is somehow missing.
-				$url = get_post_meta( $existing_product_id, '_sws_payment_link_url', true );
+				// have on file for this price is still correct, UNLESS
+				// this exact link was deactivated by an earlier archive
+				// (the product is now being republished at the SAME
+				// price) — in that case the cached URL points at a now
+				// INACTIVE link and must be explicitly reactivated, not
+				// reused blindly. Also fall back to an API call if that
+				// meta is somehow missing.
+				$deactivated_by_sync = 'yes' === get_post_meta( $existing_product_id, '_sws_payment_link_deactivated_by_sync', true );
+				$url = $deactivated_by_sync ? '' : get_post_meta( $existing_product_id, '_sws_payment_link_url', true );
 				if ( ! $url ) {
 					$result = $client->reactivate_payment_link( $link_id );
 					if ( is_wp_error( $result ) ) {
-						$this->log( "Failed to refresh Payment Link {$link_id} for {$stripe_id}: " . $result->get_error_message() );
+						$this->log( "Failed to reactivate Payment Link {$link_id} for {$stripe_id}: " . $result->get_error_message() );
 						return false;
 					}
 					$url = $result['url'];
+					if ( $deactivated_by_sync ) {
+						delete_post_meta( $existing_product_id, '_sws_payment_link_deactivated_by_sync' );
+					}
 				}
 			}
 		} else {
@@ -783,6 +873,13 @@ class SWS_Sync {
 		}
 
 		$links_by_price[ $price_id ] = $link_id;
+
+		// This price has a live link again one way or another (reused,
+		// reactivated, or freshly created) — any stale "deactivated by
+		// archive" flag for an earlier price no longer applies.
+		if ( $existing_product_id ) {
+			delete_post_meta( $existing_product_id, '_sws_payment_link_deactivated_by_sync' );
+		}
 
 		// Price actually changed to something DIFFERENT from before: the
 		// OLD link needs deactivating so a bookmarked/shared copy of it

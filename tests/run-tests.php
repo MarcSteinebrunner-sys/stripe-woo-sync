@@ -189,6 +189,8 @@ class SWS_Stripe_Client_Stub extends SWS_Stripe_Client {
 	public $created_links = array();
 	public $reactivated   = array();
 	public $deactivated   = array();
+	/** @var string[] Link IDs whose NEXT deactivate_payment_link() call should fail once. */
+	public $fail_deactivate_once_for = array();
 	private $next_link_id = 1;
 
 	public function __construct() {
@@ -211,6 +213,11 @@ class SWS_Stripe_Client_Stub extends SWS_Stripe_Client {
 	}
 
 	public function deactivate_payment_link( $link_id ) {
+		$key = array_search( $link_id, $this->fail_deactivate_once_for, true );
+		if ( false !== $key ) {
+			unset( $this->fail_deactivate_once_for[ $key ] );
+			return new WP_Error( 'stripe_error', "Simulated deactivation failure for {$link_id}." );
+		}
 		$this->deactivated[] = $link_id;
 		return array( 'id' => $link_id, 'active' => false );
 	}
