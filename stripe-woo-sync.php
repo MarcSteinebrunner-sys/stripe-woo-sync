@@ -729,6 +729,31 @@ function sws_edit_screen_notice() {
 add_action( 'edit_form_top', 'sws_edit_screen_notice' );
 
 /**
+ * Clears `_sws_archived_by_sync` the moment an admin takes a product OUT
+ * of the exact 'draft' state the sync itself left it in — trashing it,
+ * making it private, or restoring it from trash all count. Without this,
+ * the flag survives the admin's decision and the NEXT sync run (seeing
+ * the flag still set to 'yes') republishes the product again even though
+ * the admin never put it back in that specific 'draft' state themselves.
+ *
+ * Deliberately does NOT fire for draft -> draft (no real transition) or
+ * for a transition the sync's OWN archive_single_product() just made
+ * (that one correctly keeps the flag so a later sync knows to
+ * republish) — this hook only needs to clear the flag when something
+ * OTHER than our own archiving moved the post away from 'draft'.
+ *
+ * @param string  $new_status
+ * @param string  $old_status
+ * @param WP_Post $post
+ */
+function sws_clear_archive_flag_on_status_change( $new_status, $old_status, $post ) {
+	if ( 'product' === $post->post_type && 'draft' === $old_status && 'draft' !== $new_status ) {
+		delete_post_meta( $post->ID, '_sws_archived_by_sync' );
+	}
+}
+add_action( 'transition_post_status', 'sws_clear_archive_flag_on_status_change', 10, 3 );
+
+/**
  * Format the "/ month" / "every 3 months" price suffix for a recurring
  * (subscription) price. Returns '' for a one-time price ($interval empty)
  * so callers never need a separate branch for that case. Fully
