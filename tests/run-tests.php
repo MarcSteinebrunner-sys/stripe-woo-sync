@@ -228,6 +228,39 @@ $preview = $sync->preview_filter_impact( $stub, 'sync_to_woo', 'true' );
 sws_test_assert_equals( 'preview: 1 matching product', $preview['matching'], 1 );
 delete_option( SWS_OPTION_FILTER_ENABLED );
 
+echo "\n=== trashed/private after a sync-archive is never auto-republished ===\n";
+$stub = new SWS_Stripe_Client_Stub();
+$p = sws_test_product( 'prod_republish_guard', 'price_rg1', 1200, 'eur' );
+sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $p, $stub ) );
+$wc_id = sws_test_call_private( $sync, 'find_existing_product_id', array( 'prod_republish_guard' ) );
+
+// Simulate: the sync archived it (price disappeared), flagging it.
+$no_price = array( 'id' => 'prod_republish_guard', 'name' => 'x', 'description' => '' );
+sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $no_price, $stub ) );
+sws_test_assert_equals( 'archived by sync -> draft', get_post_status( $wc_id ), 'draft' );
+sws_test_assert_equals( 'archived_by_sync flag set', get_post_meta( $wc_id, '_sws_archived_by_sync', true ), 'yes' );
+
+// Admin then trashes it themselves (not the sync).
+wp_trash_post( $wc_id );
+sws_test_assert_equals( 'admin trashed it', get_post_status( $wc_id ), 'trash' );
+
+// Product reappears with a valid price on Stripe -> sync runs again.
+sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $p, $stub ) );
+sws_test_assert_equals( 'trashed product is NOT auto-republished', get_post_status( $wc_id ), 'trash' );
+
+// Same check for "private" instead of trash.
+wp_update_post( array( 'ID' => $wc_id, 'post_status' => 'draft' ) ); // untrash first
+update_post_meta( $wc_id, '_sws_archived_by_sync', 'yes' );
+wp_update_post( array( 'ID' => $wc_id, 'post_status' => 'private' ) );
+sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $p, $stub ) );
+sws_test_assert_equals( 'private product is NOT auto-republished', get_post_status( $wc_id ), 'private' );
+
+// But a product the sync itself left in 'draft' IS republished as before.
+wp_update_post( array( 'ID' => $wc_id, 'post_status' => 'draft' ) );
+update_post_meta( $wc_id, '_sws_archived_by_sync', 'yes' );
+sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $p, $stub ) );
+sws_test_assert_equals( 'sync-archived draft product IS republished', get_post_status( $wc_id ), 'publish' );
+
 echo "\n" . ( $sws_test_failures > 0 ? "{$sws_test_failures} FAILURE(S)\n" : "ALL TESTS PASSED\n" );
 if ( $sws_test_failures > 0 ) {
 	exit( 1 );
