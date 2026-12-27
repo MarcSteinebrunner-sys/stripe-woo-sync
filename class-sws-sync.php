@@ -418,12 +418,23 @@ class SWS_Sync {
 			&& count( $to_archive ) / $previously_published_count > self::MAX_ARCHIVE_FRACTION
 		) {
 			$this->log( sprintf(
-				'Refusing to archive %d of %d previously-published products in one run (over the %.0f%% safety cap) — leaving them untouched. Check the Stripe account/key if this many products are genuinely gone, or use "Apply filter now" (which bypasses this cap after an explicit confirmation) if this is from intentionally enabling the metadata filter.',
+				'Refusing to archive %d of %d previously-published products in one run (over the %.0f%% safety cap) — leaving them untouched. Check the Stripe account/key if this many products are genuinely gone, or use the admin UI\'s "Archive anyway" action if this is intentional.',
 				count( $to_archive ),
 				$previously_published_count,
 				self::MAX_ARCHIVE_FRACTION * 100
 			) );
+			if ( ! $this->dry_run ) {
+				update_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED, $this->describe_blocked_products( $to_archive ) );
+			}
 			return 0;
+		}
+
+		// Not blocked this run (either under the cap, or $bypass_cap was
+		// used) — clear any stale "blocked" notice from a previous run so
+		// the admin UI doesn't keep showing an action that no longer
+		// applies.
+		if ( ! $this->dry_run ) {
+			delete_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED );
 		}
 
 		if ( $this->dry_run ) {
@@ -435,6 +446,26 @@ class SWS_Sync {
 		}
 
 		return count( $to_archive );
+	}
+
+	/**
+	 * Builds the human-readable list stored for the admin UI when the
+	 * archive-safety-cap blocks a run — shown on the Sync tab with an
+	 * "Archive anyway" action that reruns with the cap bypassed.
+	 *
+	 * @param int[] $post_ids
+	 * @return array[] array of array('post_id','name','stripe_id')
+	 */
+	private function describe_blocked_products( $post_ids ) {
+		$items = array();
+		foreach ( $post_ids as $post_id ) {
+			$items[] = array(
+				'post_id'   => $post_id,
+				'name'      => get_the_title( $post_id ),
+				'stripe_id' => get_post_meta( $post_id, '_sws_stripe_product_id', true ),
+			);
+		}
+		return $items;
 	}
 
 	/**
