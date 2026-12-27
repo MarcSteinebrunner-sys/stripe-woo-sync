@@ -585,12 +585,16 @@ class SWS_Sync {
 		// Only touch publication status in the cases we're actually
 		// responsible for: a brand-new product gets published; an EXISTING
 		// product only gets (re-)published if WE were the ones who
-		// archived it previously (the flag is cleared once we do). A
-		// product an admin deliberately set to draft/private/trash
-		// themselves (no flag) is left exactly as they set it.
+		// archived it previously (the flag is cleared once we do) AND it
+		// is still sitting exactly where our own archive left it ('draft').
+		// If an admin has since trashed it or set it to private themselves,
+		// the flag alone must not override that — only a product our own
+		// archive_single_product() put into 'draft' gets auto-republished.
 		if ( $is_new ) {
 			$product->set_status( 'publish' );
-		} elseif ( 'yes' === get_post_meta( $existing_id, '_sws_archived_by_sync', true ) ) {
+		} elseif ( 'yes' === get_post_meta( $existing_id, '_sws_archived_by_sync', true )
+			&& 'draft' === get_post_status( $existing_id )
+		) {
 			$product->set_status( 'publish' );
 		}
 
