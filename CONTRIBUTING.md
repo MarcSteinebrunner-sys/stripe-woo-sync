@@ -8,6 +8,8 @@
 - Every PR description includes a test plan — what was actually run/verified,
   not just "should work".
 - `main` is always deployable; nothing lands there except via a merged PR.
+- **The agent never merges a PR.** It opens the PR, verifies/tests its own
+  work, and reports — @MarcSteinebrunner-sys reviews and merges himself.
 
 ## Issues
 - Checked after every work session on this repo, and at minimum once a day
