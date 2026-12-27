@@ -90,16 +90,18 @@ class SWS_Sync {
 		$got_lock = (int) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', self::LOCK_NAME, self::LOCK_TIMEOUT ) );
 		if ( 1 !== $got_lock ) {
 			$this->log( 'A sync is already running (or the lock could not be acquired) — skipping this trigger.' );
-			return;
+			return array( 'status' => 'already_running' );
 		}
 
 		$this->dry_run = $dry_run;
 
 		try {
-			$this->run_locked( $trigger, $bypass_archive_cap );
+			$result = $this->run_locked( $trigger, $bypass_archive_cap );
 		} finally {
 			$wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', self::LOCK_NAME ) );
 		}
+
+		return $result;
 	}
 
 	private function run_locked( $trigger, $bypass_archive_cap ) {
@@ -107,12 +109,12 @@ class SWS_Sync {
 
 		if ( empty( $api_key ) ) {
 			$this->log( 'No Stripe API key configured — skipping sync.' );
-			return;
+			return array( 'status' => 'no_api_key' );
 		}
 
 		if ( ! class_exists( 'WooCommerce' ) ) {
 			$this->log( 'WooCommerce is not active — skipping sync.' );
-			return;
+			return array( 'status' => 'woocommerce_inactive' );
 		}
 
 		$this->log( 'Sync started' . ( $this->dry_run ? ' (DRY RUN)' : '' ) . " (trigger: {$trigger})." );
@@ -124,8 +126,7 @@ class SWS_Sync {
 		// must NOT be treated as "the shop now has zero/fewer products".
 		// Abort the entire run, change nothing, and surface the error.
 		if ( is_wp_error( $products ) ) {
-			$this->finish_run( $trigger, array( 'error' => $products->get_error_message() ) );
-			return;
+			return $this->finish_run( $trigger, array( 'error' => $products->get_error_message() ) );
 		}
 
 		$filter_enabled = (bool) get_option( SWS_OPTION_FILTER_ENABLED, false );
@@ -150,8 +151,7 @@ class SWS_Sync {
 		// catalog down to zero matches.
 		if ( 0 === count( $products ) && $previously_published_count > 0 ) {
 			$message = "Stripe returned ZERO active products, but {$previously_published_count} product(s) are currently published from a previous sync. This looks like a misconfigured key/account rather than a real catalog change — aborting without archiving anything.";
-			$this->finish_run( $trigger, array( 'error' => $message ) );
-			return;
+			return $this->finish_run( $trigger, array( 'error' => $message ) );
 		}
 
 		$created = 0;
@@ -193,7 +193,7 @@ class SWS_Sync {
 
 		$archived = $this->archive_removed_products( $seen_stripe_ids, $previously_published_count, $bypass_archive_cap );
 
-		$this->finish_run( $trigger, array(
+		return $this->finish_run( $trigger, array(
 			'fetched'      => count( $products ),
 			'filtered_out' => $filtered_out,
 			'created'      => $created,
@@ -212,6 +212,9 @@ class SWS_Sync {
 	 * @param string $trigger
 	 * @param array  $data Either array('error' => string) or the full
 	 *                     counts array (fetched/filtered_out/created/...).
+	 * @return array The full result entry, so callers (e.g. the "Sync now"
+	 *               admin notice) can report the ACTUAL outcome instead of
+	 *               always assuming success.
 	 */
 	private function finish_run( $trigger, $data ) {
 		$is_error = isset( $data['error'] );
@@ -220,6 +223,7 @@ class SWS_Sync {
 				'timestamp' => time(),
 				'trigger'   => $trigger,
 				'dry_run'   => $this->dry_run,
+				'status'    => $is_error ? 'error' : 'success',
 			),
 			$data
 		);
@@ -245,12 +249,13 @@ class SWS_Sync {
 			// aren't persisted to SWS_OPTION_LAST_RESULT (which drives the
 			// "last REAL run" summary shown in the Sync tab).
 			$this->append_run_log( $entry );
-			return;
+			return $entry;
 		}
 
 		update_option( SWS_OPTION_LAST_RESULT, $entry );
 		$this->append_run_log( $entry );
 		$this->handle_failure_alert( $is_error );
+		return $entry;
 	}
 
 	/**

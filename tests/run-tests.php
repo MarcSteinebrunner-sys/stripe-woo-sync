@@ -228,6 +228,16 @@ $preview = $sync->preview_filter_impact( $stub, 'sync_to_woo', 'true' );
 sws_test_assert_equals( 'preview: 1 matching product', $preview['matching'], 1 );
 delete_option( SWS_OPTION_FILTER_ENABLED );
 
+echo "\n=== manual run notice reflects the ACTUAL result, not always success ===\n";
+if ( ! function_exists( 'sws_format_run_notice' ) ) {
+	require_once dirname( __DIR__ ) . '/stripe-woo-sync.php';
+}
+sws_test_assert_equals( 'success -> success notice', strpos( sws_format_run_notice( array( 'status' => 'success' ), false ), 'notice-success' ) !== false, true );
+sws_test_assert_equals( 'error -> error notice with the message', strpos( sws_format_run_notice( array( 'status' => 'error', 'error' => 'Invalid API Key' ), false ), 'Invalid API Key' ) !== false, true );
+sws_test_assert_equals( 'error notice uses notice-error', strpos( sws_format_run_notice( array( 'status' => 'error', 'error' => 'x' ), false ), 'notice-error' ) !== false, true );
+sws_test_assert_equals( 'already_running -> warning notice, not success', strpos( sws_format_run_notice( array( 'status' => 'already_running' ), false ), 'notice-success' ) === false, true );
+sws_test_assert_equals( 'no_api_key -> error notice, not success', strpos( sws_format_run_notice( array( 'status' => 'no_api_key' ), false ), 'notice-success' ) === false, true );
+
 echo "\n" . ( $sws_test_failures > 0 ? "{$sws_test_failures} FAILURE(S)\n" : "ALL TESTS PASSED\n" );
 if ( $sws_test_failures > 0 ) {
 	exit( 1 );
