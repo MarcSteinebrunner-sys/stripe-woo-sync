@@ -120,6 +120,43 @@ foreach ( array( $wc_n1, $wc_n2, $wc_n3 ) as $id ) {
 	sws_test_assert_equals( 'still published after a second unapplied run', get_post_status( $id ), 'publish' );
 }
 
+echo "\n=== UNDER-cap ratio, filter enabled but unapplied: must STILL archive nothing ===\n";
+// This is the test that actually distinguishes the fix from the
+// pre-existing archive-cap safety net: 1 non-matching product out of 4
+// total is only a 25% ratio, well UNDER the 50% MAX_ARCHIVE_FRACTION
+// cap -- so the cap alone would NOT have stopped the old, buggy code
+// from archiving it. Only the filter-gating fix (treating a
+// non-matching product as still "seen" while unapplied) can be the
+// reason this stays published; without the fix, this sub-test fails.
+$ug_m1 = sws_test_product( 'filt20_ug_m1', 'price_f20ugm1', 1000, 'eur', null, array( 'sync_to_woo' => 'true' ) );
+$ug_m2 = sws_test_product( 'filt20_ug_m2', 'price_f20ugm2', 1000, 'eur', null, array( 'sync_to_woo' => 'true' ) );
+$ug_m3 = sws_test_product( 'filt20_ug_m3', 'price_f20ugm3', 1000, 'eur', null, array( 'sync_to_woo' => 'true' ) );
+$ug_n  = sws_test_product( 'filt20_ug_n', 'price_f20ugn', 1000, 'eur' );
+update_option( SWS_OPTION_FILTER_ENABLED, false ); // off while creating, same as pm/pn1-3 above
+$stub->products = array( $ug_m1, $ug_m2, $ug_m3, $ug_n );
+add_filter( 'sws_stripe_client', $inject );
+$sync->run( 'test', false ); // create all 4, filter OFF so far
+remove_filter( 'sws_stripe_client', $inject );
+$wc_ug_m1 = sws_test_call_private( $sync, 'find_existing_product_id', array( $ug_m1['id'] ) );
+$wc_ug_n  = sws_test_call_private( $sync, 'find_existing_product_id', array( $ug_n['id'] ) );
+update_option( SWS_OPTION_FILTER_ENABLED, true );
+
+add_filter( 'sws_stripe_client', $inject );
+$result = $sync->run( 'cron', false );
+remove_filter( 'sws_stripe_client', $inject );
+sws_test_assert_equals( 'under-cap ratio, unapplied: archives nothing (would be 1/4 = 25%, well under the 50% cap)', $result['archived'], 0 );
+sws_test_assert_equals( 'under-cap ratio, unapplied: non-matching product stays published', get_post_status( $wc_ug_n ), 'publish' );
+sws_test_assert_equals( 'under-cap ratio, unapplied: matching product also stays published', get_post_status( $wc_ug_m1 ), 'publish' );
+
+// Clean up this sub-test's own products before moving on to the
+// apply_filter sub-test, which uses pm/pn1/pn2/pn3's denominator and
+// must not be contaminated by these four extra published products.
+foreach ( array( $wc_ug_m1, sws_test_call_private( $sync, 'find_existing_product_id', array( $ug_m2['id'] ) ), sws_test_call_private( $sync, 'find_existing_product_id', array( $ug_m3['id'] ) ), $wc_ug_n ) as $id ) {
+	wp_update_post( array( 'ID' => $id, 'post_status' => 'private' ) );
+}
+update_option( SWS_OPTION_FILTER_ENABLED, true ); // leave as it was for the next sub-test
+$stub->products = array( $pm, $pn1, $pn2, $pn3 ); // restore for the apply_filter sub-test below
+
 echo "\n=== \"Apply filter now\" (trigger apply_filter) actually enacts it, and marks it applied ===\n";
 add_filter( 'sws_stripe_client', $inject );
 $result = $sync->run( 'apply_filter', false, true );
