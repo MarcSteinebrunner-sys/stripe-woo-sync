@@ -156,3 +156,51 @@ update_post_meta( $wc_id6, '_sws_archived_by_sync', 'yes' ); // simulate: the sy
 sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $p6, $stub ) );
 sws_test_assert_equals( 'once it is a sync-archived draft again, the next sync republishes AND reactivates', get_post_status( $wc_id6 ), 'publish' );
 sws_test_assert_equals( 'link finally reactivated once the product is actually going live', in_array( $link_id6, $stub->reactivated, true ), true );
+
+echo "\n=== review follow-up 4: hidden product, price reverts while hidden (A -> B -> private -> A) ===\n";
+// Exact repro from the review: price A -> B, then hide the product ->
+// price back to A while still hidden -> publish -> must show price A
+// with an ACTIVE link for A, never B's now-inactive one.
+$stub = new SWS_Stripe_Client_Stub();
+$pA = sws_test_product( 'deactivate_g', 'price_dg_a', 1000, 'eur' );
+sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $pA, $stub ) );
+$wc_idG = sws_test_call_private( $sync, 'find_existing_product_id', array( $pA['id'] ) );
+$link_idA = sws_test_call_private( $sync, 'current_payment_link_id_for', array( $wc_idG ) );
+
+$pB = sws_test_product( 'deactivate_g', 'price_dg_b', 2000, 'eur' );
+sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $pB, $stub ) ); // A -> B while published
+$link_idB = sws_test_call_private( $sync, 'current_payment_link_id_for', array( $wc_idG ) );
+sws_test_assert_equals( 'A and B are different links', $link_idA !== $link_idB, true );
+
+wp_update_post( array( 'ID' => $wc_idG, 'post_status' => 'private' ) ); // admin hides it
+sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $pA, $stub ) ); // B -> A while HIDDEN
+sws_test_assert_equals( 'still private (not republished)', get_post_status( $wc_idG ), 'private' );
+sws_test_assert_equals( 'flagged that price A\'s link still needs activating once published', get_post_meta( $wc_idG, '_sws_payment_link_deactivated_by_sync', true ), 'yes' );
+
+wp_update_post( array( 'ID' => $wc_idG, 'post_status' => 'draft' ) );
+update_post_meta( $wc_idG, '_sws_archived_by_sync', 'yes' ); // simulate: sync itself put it in draft
+sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $pA, $stub ) ); // admin publishes -> sync runs
+sws_test_assert_equals( 'republished showing price A', get_post_status( $wc_idG ), 'publish' );
+sws_test_assert_equals( 'price A\'s own link (not B\'s) was reactivated', in_array( $link_idA, $stub->reactivated, true ), true );
+sws_test_assert_equals( 'exactly one link ever created for A (the republish didn\'t create a second)', count( array_filter( $stub->created_links, function ( $l ) use ( $pA ) { return $l['price_id'] === $pA['default_price']['id']; } ) ), 1 );
+
+echo "\n=== review follow-up 5: same sequence, but via the TRASH instead of private ===\n";
+$stub = new SWS_Stripe_Client_Stub();
+$pA2 = sws_test_product( 'deactivate_h', 'price_dh_a', 1000, 'eur' );
+sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $pA2, $stub ) );
+$wc_idH = sws_test_call_private( $sync, 'find_existing_product_id', array( $pA2['id'] ) );
+$link_idA2 = sws_test_call_private( $sync, 'current_payment_link_id_for', array( $wc_idH ) );
+
+$pB2 = sws_test_product( 'deactivate_h', 'price_dh_b', 2000, 'eur' );
+sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $pB2, $stub ) ); // A -> B
+
+wp_trash_post( $wc_idH ); // admin trashes it
+sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $pA2, $stub ) ); // B -> A while TRASHED
+sws_test_assert_equals( 'still trashed (not republished)', get_post_status( $wc_idH ), 'trash' );
+sws_test_assert_equals( 'flagged that price A\'s link still needs activating once published', get_post_meta( $wc_idH, '_sws_payment_link_deactivated_by_sync', true ), 'yes' );
+
+wp_update_post( array( 'ID' => $wc_idH, 'post_status' => 'draft' ) ); // admin restores it
+update_post_meta( $wc_idH, '_sws_archived_by_sync', 'yes' );
+sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $pA2, $stub ) );
+sws_test_assert_equals( 'republished showing price A', get_post_status( $wc_idH ), 'publish' );
+sws_test_assert_equals( 'price A\'s own link was reactivated', in_array( $link_idA2, $stub->reactivated, true ), true );

@@ -863,8 +863,14 @@ class SWS_Sync {
 					// Hidden product (private/draft/trash, not something
 					// we're republishing) — never reactivate a link
 					// nobody should be able to use yet. Just record the
-					// mapping; whatever URL was last known stays as-is.
+					// mapping and flag that THIS price's link still needs
+					// activating once the product actually goes live —
+					// without the flag, the cached URL stored here would
+					// be reused blindly on a later republish (review
+					// bug: price A -> B -> private -> back to A -> publish
+					// showed A's price next to B's now-inactive link).
 					$url = get_post_meta( $existing_product_id, '_sws_payment_link_url', true ) ?: "https://dashboard.stripe.com/payment-links/{$link_id}";
+					update_post_meta( $existing_product_id, '_sws_payment_link_deactivated_by_sync', 'yes' );
 				} else {
 					// We've seen this price before (A -> B -> A) — reactivate
 					// its original link instead of creating a new one.
