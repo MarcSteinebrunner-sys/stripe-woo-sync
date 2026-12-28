@@ -184,6 +184,43 @@ function sws_test_delete_test_products() {
 	}
 }
 
+/**
+ * Stripe IDs of every CURRENTLY PUBLISHED synced product that this
+ * suite did NOT itself create (i.e. not using SWS_TEST_ID_PREFIX) --
+ * READ-ONLY, ids only. Pass these into a "seen" array for any
+ * archive-cap test so a real product already on the dev install is
+ * never mistaken for "disappeared from Stripe" and swept into a
+ * to_archive set. Deliberately does NOT construct any fake Stripe
+ * product/price data for these -- a PREVIOUS version of this helper
+ * did, and running one of those through the real upsert path
+ * overwrote two real demo products' actual Payment Link metadata with
+ * stub-generated fake IDs.
+ *
+ * @return string[]
+ */
+function sws_test_other_published_stripe_ids() {
+	$query = new WP_Query( array(
+		'post_type'      => 'product',
+		'post_status'    => 'publish',
+		'posts_per_page' => -1,
+		'fields'         => 'ids',
+		'meta_query'     => array(
+			array(
+				'key'     => '_sws_stripe_product_id',
+				'compare' => 'EXISTS',
+			),
+		),
+	) );
+	$ids = array();
+	foreach ( $query->posts as $post_id ) {
+		$stripe_id = get_post_meta( $post_id, '_sws_stripe_product_id', true );
+		if ( 0 !== strpos( $stripe_id, SWS_TEST_ID_PREFIX ) ) {
+			$ids[] = $stripe_id;
+		}
+	}
+	return $ids;
+}
+
 class SWS_Stripe_Client_Stub extends SWS_Stripe_Client {
 	public $products = array();
 	public $created_links = array();

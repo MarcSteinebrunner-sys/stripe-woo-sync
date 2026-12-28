@@ -177,8 +177,31 @@ class SWS_Sync {
 		// NOTHING came back from Stripe at all (truly empty/wrong account),
 		// not when the filter legitimately narrows an otherwise non-empty
 		// catalog down to zero matches.
-		if ( 0 === count( $products ) && $previously_published_count > 0 ) {
-			$message = "Stripe returned ZERO active products, but {$previously_published_count} product(s) are currently published from a previous sync. This looks like a misconfigured key/account rather than a real catalog change — aborting without archiving anything.";
+		//
+		// Per review: this must behave exactly like the normal archive cap,
+		// not like a hard, un-overridable error — an admin who is SURE the
+		// key/account is correct (e.g. the last product really was removed
+		// from Stripe) needs the same "see what's blocked, then Archive
+		// anyway" path, even for this edge case. $bypass_archive_cap
+		// (the explicit, admin-confirmed one-off) skips this guard
+		// entirely and falls through to archive everything normally.
+		if ( 0 === count( $products ) && $previously_published_count > 0 && ! $bypass_archive_cap ) {
+			$blocked_query = new WP_Query( array(
+				'post_type'      => 'product',
+				'post_status'    => 'publish',
+				'posts_per_page' => -1,
+				'fields'         => 'ids',
+				'meta_query'     => array(
+					array(
+						'key'     => '_sws_stripe_product_id',
+						'compare' => 'EXISTS',
+					),
+				),
+			) );
+			if ( ! $this->dry_run ) {
+				update_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED, $this->describe_blocked_products( $blocked_query->posts ) );
+			}
+			$message = "Stripe returned ZERO active products, but {$previously_published_count} product(s) are currently published from a previous sync. This looks like a misconfigured key/account rather than a real catalog change — nothing was archived. Use \"Archive anyway\" on the Sync tab if this is genuinely correct (e.g. every product really was removed from Stripe).";
 			return $this->finish_run( $trigger, array( 'error' => $message ) );
 		}
 
@@ -219,7 +242,7 @@ class SWS_Sync {
 			update_option( SWS_OPTION_SKIPPED, $skipped_items );
 		}
 
-		$archived = $this->archive_removed_products( $seen_stripe_ids, $previously_published_count, $bypass_archive_cap );
+		$archived = $this->archive_removed_products( $seen_stripe_ids, $previously_published_count, $bypass_archive_cap, 'archive_blocked' === $trigger );
 
 		return $this->finish_run( $trigger, array(
 			'fetched'      => count( $products ),
@@ -391,7 +414,7 @@ class SWS_Sync {
 	 * @param bool  $bypass_cap
 	 * @return int Number of products archived (or that WOULD be, in a dry run).
 	 */
-	private function archive_removed_products( $seen_stripe_ids, $previously_published_count, $bypass_cap = false ) {
+	private function archive_removed_products( $seen_stripe_ids, $previously_published_count, $bypass_cap = false, $require_confirmed_match = false ) {
 		$query = new WP_Query( array(
 			'post_type'      => 'product',
 			'post_status'    => 'publish',
@@ -413,34 +436,69 @@ class SWS_Sync {
 			}
 		}
 
-		if ( ! $bypass_cap
-			&& $previously_published_count > 0
-			&& count( $to_archive ) / $previously_published_count > self::MAX_ARCHIVE_FRACTION
-		) {
-			$this->log( sprintf(
-				'Refusing to archive %d of %d previously-published products in one run (over the %.0f%% safety cap) — leaving them untouched. Check the Stripe account/key if this many products are genuinely gone, or use the admin UI\'s "Archive anyway" action if this is intentional.',
-				count( $to_archive ),
-				$previously_published_count,
-				self::MAX_ARCHIVE_FRACTION * 100
-			) );
-			if ( ! $this->dry_run ) {
-				update_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED, $this->describe_blocked_products( $to_archive ) );
-			}
-			return 0;
-		}
-
-		// Not blocked this run (either under the cap, or $bypass_cap was
-		// used) — clear any stale "blocked" notice from a previous run so
-		// the admin UI doesn't keep showing an action that no longer
-		// applies.
-		if ( ! $this->dry_run ) {
-			delete_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED );
-		}
-
 		if ( $this->dry_run ) {
 			return count( $to_archive ); // report what WOULD happen, touch nothing
 		}
 
+		if ( $bypass_cap ) {
+			// The explicit, admin-confirmed "Archive anyway" / "Apply
+			// filter now" action. For "Archive anyway" specifically
+			// ($require_confirmed_match), the admin confirmed an EXACT
+			// list a moment ago via the Preview step — if even one
+			// MORE product has since disappeared too, archive nothing
+			// extra and re-show the updated (larger) list for a fresh
+			// confirmation, rather than silently sweeping it in.
+			if ( $require_confirmed_match ) {
+				$confirmed_ids = wp_list_pluck( (array) get_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED, array() ), 'post_id' );
+				$extra = array_diff( $to_archive, $confirmed_ids );
+				if ( $extra ) {
+					update_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED, $this->describe_blocked_products( $to_archive ) );
+					$this->log( 'Archive anyway: the set of affected products changed since it was confirmed — archived nothing, showing the updated list instead.' );
+					return 0;
+				}
+			}
+			foreach ( $to_archive as $post_id ) {
+				$this->archive_single_product( $post_id );
+			}
+			delete_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED );
+			return count( $to_archive );
+		}
+
+		// A product that was ALREADY on the blocked list from a PREVIOUS
+		// run stays excluded from automatic archiving on this run too,
+		// no matter what today's fraction looks like — a later
+		// denominator shift (e.g. unrelated new products appearing,
+		// which lowers the percentage even though these specific
+		// products are still just as gone) must never let a
+		// previously-blocked removal slip through without an explicit
+		// "Archive anyway" confirmation.
+		$previously_blocked_ids = wp_list_pluck( (array) get_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED, array() ), 'post_id' );
+		$still_blocked   = array_values( array_intersect( $to_archive, $previously_blocked_ids ) );
+		$new_candidates  = array_values( array_diff( $to_archive, $previously_blocked_ids ) );
+
+		$exceeds_cap = $previously_published_count > 0
+			&& count( $to_archive ) / $previously_published_count > self::MAX_ARCHIVE_FRACTION;
+
+		if ( $exceeds_cap || $still_blocked ) {
+			$blocked_ids = $exceeds_cap ? $to_archive : $still_blocked;
+			$this->log( sprintf(
+				'%d of %d previously-published products %s blocked from archiving (safety cap or a prior unconfirmed block) — leaving them untouched. Use the admin UI\'s "Archive anyway" action if this is intentional.',
+				count( $blocked_ids ),
+				$previously_published_count,
+				1 === count( $blocked_ids ) ? 'is' : 'are'
+			) );
+			update_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED, $this->describe_blocked_products( $blocked_ids ) );
+			// Anything NOT part of the blocked set (i.e. a genuinely new
+			// candidate, when the overall cap itself wasn't exceeded)
+			// still gets archived normally this run.
+			$archivable_now = $exceeds_cap ? array() : $new_candidates;
+			foreach ( $archivable_now as $post_id ) {
+				$this->archive_single_product( $post_id );
+			}
+			return count( $archivable_now );
+		}
+
+		delete_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED );
 		foreach ( $to_archive as $post_id ) {
 			$this->archive_single_product( $post_id );
 		}
