@@ -509,7 +509,7 @@ class SWS_Sync {
 	private function retry_pending_link_deactivations( $client ) {
 		$query = new WP_Query( array(
 			'post_type'      => 'product',
-			'post_status'    => 'any',
+			'post_status'    => array( 'publish', 'draft', 'pending', 'private', 'future', 'trash', 'auto-draft', 'inherit' ),
 			'posts_per_page' => -1,
 			'fields'         => 'ids',
 			'meta_query'     => array(
@@ -522,6 +522,21 @@ class SWS_Sync {
 		foreach ( $query->posts as $post_id ) {
 			$link_id = get_post_meta( $post_id, '_sws_pending_deactivation_link_id', true );
 			if ( ! $link_id ) {
+				continue;
+			}
+			// Never deactivate a link that has since become the CURRENT
+			// one again for a product that is actually PUBLISHED again
+			// (e.g. it republished at the same price after this pending
+			// entry was queued, and resolve_payment_link() didn't get a
+			// chance to clear it for whatever reason) — clearing the
+			// stale flag here is enough, no API call needed. A product
+			// that is NOT published must still have its link
+			// deactivated regardless of what the price-map says is
+			// "current" — an archived/trashed product's link should
+			// never stay active just because no OTHER price took over.
+			$is_published = 'publish' === get_post_status( $post_id );
+			if ( $is_published && $link_id === $this->current_payment_link_id_for( $post_id ) ) {
+				delete_post_meta( $post_id, '_sws_pending_deactivation_link_id' );
 				continue;
 			}
 			$result = $client->deactivate_payment_link( $link_id );
@@ -690,7 +705,7 @@ class SWS_Sync {
 		// only commit the price if the link step actually succeeded — a
 		// product must never end up showing a NEW price next to an OLD
 		// (possibly now-invalid) payment link, or vice versa.
-		$link = $this->resolve_payment_link( $is_new ? 0 : $existing_id, $stripe_id, $default_price, $client );
+		$link = $this->resolve_payment_link( $is_new ? 0 : $existing_id, $stripe_id, $default_price, $client, 'publish' === $product->get_status() );
 		if ( false === $link ) {
 			$this->last_skip_reason = 'Payment link could not be created/updated on Stripe — price left unchanged to avoid a mismatch between the displayed price and the checkout link.';
 			$this->log( "Product {$stripe_id}: payment link step failed, not updating price this run." );
@@ -790,9 +805,18 @@ class SWS_Sync {
 	 * @param string             $stripe_id
 	 * @param array              $default_price
 	 * @param SWS_Stripe_Client  $client
+	 * @param bool               $will_be_published Whether the product IS
+	 *                           currently published or is ABOUT to become
+	 *                           published by this very save — a link is
+	 *                           only ever reactivated for a product that
+	 *                           will actually be visible; a hidden
+	 *                           (private/draft/trashed) product keeps
+	 *                           whatever link state it already has instead
+	 *                           of silently reactivating a link nobody
+	 *                           should be able to use yet.
 	 * @return array|false array('url', 'links_by_price', 'deactivate' => link_id|null), or false if this step failed.
 	 */
-	private function resolve_payment_link( $existing_product_id, $stripe_id, $default_price, $client ) {
+	private function resolve_payment_link( $existing_product_id, $stripe_id, $default_price, $client, $will_be_published = true ) {
 		$price_id          = $default_price['id'];
 		$links_by_price     = $existing_product_id ? (array) get_post_meta( $existing_product_id, '_sws_payment_links_by_price', true ) : array();
 		$current_price_id  = $existing_product_id ? get_post_meta( $existing_product_id, '_sws_stripe_price_id', true ) : '';
@@ -817,10 +841,14 @@ class SWS_Sync {
 		// Retry any deactivation that failed on a previous run before
 		// doing anything else — otherwise a transient failure here means
 		// the old link just stays active forever (nobody ever looks at it
-		// again once the price has already moved on).
+		// again once the price has already moved on). NEVER retry it if
+		// it's actually the link THIS run is about to use again for the
+		// current price — that would deactivate the very link we're
+		// re-activating a few lines below.
 		if ( $existing_product_id ) {
 			$pending = get_post_meta( $existing_product_id, '_sws_pending_deactivation_link_id', true );
-			if ( $pending ) {
+			$current_price_link = $links_by_price[ $price_id ] ?? null;
+			if ( $pending && $pending !== $current_price_link ) {
 				$retry = $client->deactivate_payment_link( $pending );
 				if ( ! is_wp_error( $retry ) ) {
 					delete_post_meta( $existing_product_id, '_sws_pending_deactivation_link_id' );
@@ -831,14 +859,22 @@ class SWS_Sync {
 		if ( isset( $links_by_price[ $price_id ] ) ) {
 			$link_id = $links_by_price[ $price_id ];
 			if ( $price_changed ) {
-				// We've seen this price before (A -> B -> A) — reactivate
-				// its original link instead of creating a new one.
-				$result = $client->reactivate_payment_link( $link_id );
-				if ( is_wp_error( $result ) ) {
-					$this->log( "Failed to reactivate Payment Link {$link_id} for {$stripe_id}: " . $result->get_error_message() );
-					return false;
+				if ( ! $will_be_published ) {
+					// Hidden product (private/draft/trash, not something
+					// we're republishing) — never reactivate a link
+					// nobody should be able to use yet. Just record the
+					// mapping; whatever URL was last known stays as-is.
+					$url = get_post_meta( $existing_product_id, '_sws_payment_link_url', true ) ?: "https://dashboard.stripe.com/payment-links/{$link_id}";
+				} else {
+					// We've seen this price before (A -> B -> A) — reactivate
+					// its original link instead of creating a new one.
+					$result = $client->reactivate_payment_link( $link_id );
+					if ( is_wp_error( $result ) ) {
+						$this->log( "Failed to reactivate Payment Link {$link_id} for {$stripe_id}: " . $result->get_error_message() );
+						return false;
+					}
+					$url = $result['url'];
 				}
-				$url = $result['url'];
 			} else {
 				// Nothing changed since last run — the URL we already
 				// have on file for this price is still correct, UNLESS
@@ -847,10 +883,12 @@ class SWS_Sync {
 				// price) — in that case the cached URL points at a now
 				// INACTIVE link and must be explicitly reactivated, not
 				// reused blindly. Also fall back to an API call if that
-				// meta is somehow missing.
+				// meta is somehow missing. Either way, NEVER make a
+				// reactivation call for a product that isn't (about to
+				// be) published — see the $will_be_published docblock.
 				$deactivated_by_sync = 'yes' === get_post_meta( $existing_product_id, '_sws_payment_link_deactivated_by_sync', true );
-				$url = $deactivated_by_sync ? '' : get_post_meta( $existing_product_id, '_sws_payment_link_url', true );
-				if ( ! $url ) {
+				$url = ( $deactivated_by_sync && $will_be_published ) ? '' : get_post_meta( $existing_product_id, '_sws_payment_link_url', true );
+				if ( ! $url && $will_be_published ) {
 					$result = $client->reactivate_payment_link( $link_id );
 					if ( is_wp_error( $result ) ) {
 						$this->log( "Failed to reactivate Payment Link {$link_id} for {$stripe_id}: " . $result->get_error_message() );
@@ -860,6 +898,12 @@ class SWS_Sync {
 					if ( $deactivated_by_sync ) {
 						delete_post_meta( $existing_product_id, '_sws_payment_link_deactivated_by_sync' );
 					}
+				} elseif ( ! $url ) {
+					// Hidden product, no cached URL to fall back on —
+					// just reference the link by its dashboard URL rather
+					// than making a write call for something nobody will
+					// see yet.
+					$url = "https://dashboard.stripe.com/payment-links/{$link_id}";
 				}
 			}
 		} else {
@@ -876,9 +920,25 @@ class SWS_Sync {
 
 		// This price has a live link again one way or another (reused,
 		// reactivated, or freshly created) — any stale "deactivated by
-		// archive" flag for an earlier price no longer applies.
-		if ( $existing_product_id ) {
+		// archive" flag for an earlier price no longer applies, and if
+		// THIS link was the one flagged pending-deactivation, that flag
+		// is now stale too: deactivating it next run would kill the
+		// link this product is actively using again. (Review-reported
+		// bug: a product could return to 'publish' with its link active
+		// again while a pending-deactivation retry for that SAME link
+		// was still queued from before, and the next run's retry would
+		// then deactivate a published product's current link.)
+		//
+		// ONLY clear these when $will_be_published is true — for a
+		// hidden product we deliberately did NOT reactivate anything
+		// above, so the flags must survive untouched until a LATER run
+		// actually republishes it and does the real reactivation.
+		if ( $existing_product_id && $will_be_published ) {
 			delete_post_meta( $existing_product_id, '_sws_payment_link_deactivated_by_sync' );
+			$pending_link_id = get_post_meta( $existing_product_id, '_sws_pending_deactivation_link_id', true );
+			if ( $pending_link_id && $pending_link_id === $link_id ) {
+				delete_post_meta( $existing_product_id, '_sws_pending_deactivation_link_id' );
+			}
 		}
 
 		// Price actually changed to something DIFFERENT from before: the
