@@ -89,6 +89,11 @@ class SWS_Sync {
 	/** @var bool Current run's dry-run flag, read by every mutating helper. */
 	private $dry_run = false;
 
+	/** @var bool Set by archive_removed_products() when "Archive anyway"
+	 * found the confirmed list stale and archived nothing, read by
+	 * run_locked() to report it distinctly in the result. */
+	private $archive_confirmation_outdated = false;
+
 	/**
 	 * Entry point, called by the cron hook, the manual "Sync now"/"Dry run"
 	 * buttons, or the key-change auto-trigger.
@@ -101,6 +106,7 @@ class SWS_Sync {
 	 */
 	public function run( $trigger = 'cron', $dry_run = false, $bypass_archive_cap = false ) {
 		global $wpdb;
+		$this->archive_confirmation_outdated = false;
 
 		$lock_name = $this->get_lock_name();
 		$lock_result = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', $lock_name, self::LOCK_TIMEOUT ) );
@@ -182,10 +188,14 @@ class SWS_Sync {
 		// not like a hard, un-overridable error — an admin who is SURE the
 		// key/account is correct (e.g. the last product really was removed
 		// from Stripe) needs the same "see what's blocked, then Archive
-		// anyway" path, even for this edge case. $bypass_archive_cap
-		// (the explicit, admin-confirmed one-off) skips this guard
-		// entirely and falls through to archive everything normally.
-		if ( 0 === count( $products ) && $previously_published_count > 0 && ! $bypass_archive_cap ) {
+		// anyway" path, even for this edge case. Only the explicit,
+		// admin-confirmed "Archive anyway" action (trigger
+		// 'archive_blocked') skips this guard — "Apply filter now" also
+		// passes $bypass_archive_cap=true, but for a DIFFERENT reason
+		// (bypassing the normal cap for its own confirmed action), and
+		// must never be allowed to sweep the whole catalog on what
+		// could just be an empty/erroring Stripe response.
+		if ( 0 === count( $products ) && $previously_published_count > 0 && 'archive_blocked' !== $trigger ) {
 			$blocked_query = new WP_Query( array(
 				'post_type'      => 'product',
 				'post_status'    => 'publish',
@@ -251,6 +261,7 @@ class SWS_Sync {
 			'updated'      => $updated,
 			'skipped'      => $skipped,
 			'archived'     => $archived,
+			'archive_confirmation_outdated' => $this->archive_confirmation_outdated,
 		) );
 	}
 
@@ -453,6 +464,7 @@ class SWS_Sync {
 				$extra = array_diff( $to_archive, $confirmed_ids );
 				if ( $extra ) {
 					update_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED, $this->describe_blocked_products( $to_archive ) );
+					$this->archive_confirmation_outdated = true;
 					$this->log( 'Archive anyway: the set of affected products changed since it was confirmed — archived nothing, showing the updated list instead.' );
 					return 0;
 				}

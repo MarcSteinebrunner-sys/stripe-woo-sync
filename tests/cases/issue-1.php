@@ -129,10 +129,10 @@ delete_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED );
 // This scenario is inherently site-wide (Stripe returning nothing
 // implicates every currently-published synced product, real demo ones
 // included) -- temporarily hide any OTHER real published synced
-// product for the duration of this one test, then restore it exactly,
-// so "Archive anyway" here can never end up archiving something this
-// suite didn't create.
-$other_ids_to_restore = array();
+// product for the duration of this one test. The harness-level
+// try/finally (tests/run-tests.php) snapshots and restores every such
+// product's exact status/meta regardless of how this suite finishes,
+// so no local restore logic is needed here.
 $other_query = new WP_Query( array(
 	'post_type'      => 'product',
 	'post_status'    => 'publish',
@@ -144,7 +144,6 @@ foreach ( $other_query->posts as $other_post_id ) {
 	$other_stripe_id = get_post_meta( $other_post_id, '_sws_stripe_product_id', true );
 	if ( 0 !== strpos( $other_stripe_id, SWS_TEST_ID_PREFIX ) ) {
 		wp_update_post( array( 'ID' => $other_post_id, 'post_status' => 'private' ) );
-		$other_ids_to_restore[] = $other_post_id;
 	}
 }
 
@@ -180,10 +179,33 @@ $result2 = $sync2->run( 'archive_blocked', false, true );
 remove_filter( 'sws_stripe_client', $inject );
 sws_test_assert_equals( 'Archive anyway works even for the zero-active-products case', get_post_status( $wc_g ), 'draft' );
 sws_test_restore_api_key( $previous_key );
+// Other real products are restored automatically by the harness-level
+// try/finally in tests/run-tests.php, regardless of how this run ends.
 
-// Restore every OTHER real product's status exactly as it was.
-foreach ( $other_ids_to_restore as $other_post_id ) {
-	wp_update_post( array( 'ID' => $other_post_id, 'post_status' => 'publish' ) );
-	delete_post_meta( $other_post_id, '_sws_archived_by_sync' );
-}
+echo "\n=== \"Apply filter now\" must NOT be allowed to sweep the catalog on an empty Stripe response ===\n";
+delete_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED );
+$previous_key2 = sws_test_set_fake_api_key();
+$stub2 = new SWS_Stripe_Client_Stub();
+$ph = sws_test_product( 'apply_filter_guard', 'price_afg1', 1000, 'eur' );
+$stub2->products = array( $ph );
+$inject2 = function () use ( $stub2 ) { return $stub2; };
+add_filter( 'sws_stripe_client', $inject2 );
+$sync3 = new SWS_Sync();
+$sync3->run( 'test', false ); // create ph, published
+remove_filter( 'sws_stripe_client', $inject2 );
+$wc_h = sws_test_call_private( $sync, 'find_existing_product_id', array( $ph['id'] ) );
+sws_test_assert_equals( 'ph published', get_post_status( $wc_h ), 'publish' );
+
+// Simulate the exact review scenario: Stripe returns an empty list
+// (e.g. a transient blip) and the admin happens to click "Apply
+// filter now" (trigger='apply_filter', bypass_archive_cap=true) at
+// that exact moment -- this must be blocked just like a normal run,
+// NOT treated the same as the explicit "Archive anyway" action.
+$stub2->products = array();
+add_filter( 'sws_stripe_client', $inject2 );
+$sync3 = new SWS_Sync();
+$sync3->run( 'apply_filter', false, true );
+remove_filter( 'sws_stripe_client', $inject2 );
+sws_test_assert_equals( 'ph is NOT archived by apply_filter on an empty Stripe response', get_post_status( $wc_h ), 'publish' );
+sws_test_restore_api_key( $previous_key2 );
 

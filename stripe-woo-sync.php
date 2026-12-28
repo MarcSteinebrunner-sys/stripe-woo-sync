@@ -553,6 +553,9 @@ function sws_format_run_notice( $result, $is_dry_run ) {
 		if ( $is_dry_run ) {
 			return '<div class="notice notice-success"><p>Dry run complete — nothing was changed, see the preview above.</p></div>';
 		}
+		if ( ! empty( $result['archive_confirmation_outdated'] ) ) {
+			return '<div class="notice notice-warning"><p>The list of affected products changed since you confirmed it — nothing was archived. Review the updated list below and confirm again.</p></div>';
+		}
 		return '<div class="notice notice-success"><p>Stripe sync executed manually.</p></div>';
 	}
 	if ( 'already_running' === $status ) {
