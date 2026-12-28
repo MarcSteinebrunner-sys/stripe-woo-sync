@@ -425,6 +425,11 @@ function sws_handle_preview_filter() {
 		return;
 	}
 
+	$api_key = sws_get_stripe_api_key();
+	if ( empty( $api_key ) ) {
+		set_transient( 'sws_filter_preview', new WP_Error( 'sws_no_api_key', __( 'No Stripe API key configured.', 'stripe-woo-sync' ) ), 5 * MINUTE_IN_SECONDS );
+		return;
+	}
 	$client = apply_filters( 'sws_stripe_client', new SWS_Stripe_Client( $api_key ), $api_key );
 	$sync   = new SWS_Sync();
 	$key    = get_option( SWS_OPTION_FILTER_KEY, 'sync_to_woo' );
@@ -542,14 +547,30 @@ function sws_handle_apply_filter() {
 		return;
 	}
 
-	// All checks passed -- the admin's confirmation is still valid.
-	$sync->run( 'apply_filter', false, true );
+	// All checks passed -- the admin's confirmation is still valid. Reuse
+	// the EXACT product list $current was just verified against (rather
+	// than letting run() fetch Stripe a third time) -- otherwise Stripe
+	// could change again in the gap between this check and run()'s own
+	// fetch, archiving something that was never actually confirmed.
+	$result = $sync->run( 'apply_filter', false, true, $current['products'] );
 	delete_transient( 'sws_filter_preview' );
 
 	// Issue #20's SWS_OPTION_FILTER_APPLIED constant may not exist yet if
 	// that fix hasn't merged -- guard so this never fatals either way.
-	if ( defined( 'SWS_OPTION_FILTER_APPLIED' ) ) {
+	// Only mark it applied if the run actually SUCCEEDED -- a lock_error,
+	// already_running, no_api_key, woocommerce_inactive, or an internal
+	// error must never be recorded as "the filter is now applied": that
+	// would leave non-matching products ungoverned by archiving on every
+	// later regular run while the admin believes it's in effect.
+	if ( defined( 'SWS_OPTION_FILTER_APPLIED' ) && 'success' === ( $result['status'] ?? null ) ) {
 		update_option( SWS_OPTION_FILTER_APPLIED, true );
+	}
+
+	if ( 'success' !== ( $result['status'] ?? null ) ) {
+		add_action( 'admin_notices', function () use ( $result ) {
+			echo '<div class="notice notice-warning"><p>The filter run itself did not complete successfully (' . esc_html( $result['status'] ?? 'unknown' ) . ( ! empty( $result['error'] ) ? ': ' . esc_html( $result['error'] ) : '' ) . ') — nothing was marked as applied. Try again.</p></div>';
+		} );
+		return;
 	}
 
 	add_action( 'admin_notices', function () {
