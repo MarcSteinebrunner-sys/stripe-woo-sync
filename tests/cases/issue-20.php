@@ -106,12 +106,14 @@ foreach ( array( $wc_n1, $wc_n2, $wc_n3 ) as $id ) {
 	sws_test_assert_equals( 'non-matching product stays published (filter not yet applied)', get_post_status( $id ), 'publish' );
 }
 sws_test_assert_equals( 'matching product also still published', get_post_status( $wc_m ), 'publish' );
+sws_test_assert_equals( 'the 3-of-4 case never lands on the archive-cap blocked list either (filter-gated, not cap-gated)', get_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED, array() ), array() );
 
-echo "\n=== same data, ratio that would be UNDER the cap: still archives nothing unapplied ===\n";
-// Same 4 products (3 non-matching of 4 total, same ratio) -- running
-// again confirms it's not a one-shot fluke; repeated unapplied runs
-// never archive. (A genuinely different, under-cap ratio is covered by
-// the "lose the flag later" scenario below, post-apply.)
+echo "\n=== same data, same (over-cap) ratio again: still archives nothing unapplied ===\n";
+// Same 4 products (3 non-matching of 4 total, still 75%, over the cap)
+// -- running again confirms it's not a one-shot fluke; repeated
+// unapplied runs never archive. (This deliberately does NOT change the
+// ratio -- the UNDER-cap case below is the one that actually
+// distinguishes the fix from the pre-existing archive-cap safety net.)
 add_filter( 'sws_stripe_client', $inject );
 $result = $sync->run( 'manual', false );
 remove_filter( 'sws_stripe_client', $inject );
@@ -128,6 +130,20 @@ echo "\n=== UNDER-cap ratio, filter enabled but unapplied: must STILL archive no
 // from archiving it. Only the filter-gating fix (treating a
 // non-matching product as still "seen" while unapplied) can be the
 // reason this stays published; without the fix, this sub-test fails.
+//
+// Per review: pm/pn1/pn2/pn3 from the scenario above are still
+// published but NOT in this sub-test's stub product list -- without
+// hiding them first, a run here would see 5 of 8 known products as
+// missing (not 1 of 4), tripping the archive cap again for the WRONG
+// reason and masking exactly what this sub-test needs to prove. Hide
+// them (and clear any blocked-list state) for the duration of this
+// sub-test only, then restore them before the apply_filter sub-test
+// below, which depends on their denominator being back to 4.
+foreach ( array( $wc_m, $wc_n1, $wc_n2, $wc_n3 ) as $id ) {
+	wp_update_post( array( 'ID' => $id, 'post_status' => 'private' ) );
+}
+delete_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED );
+
 $ug_m1 = sws_test_product( 'filt20_ug_m1', 'price_f20ugm1', 1000, 'eur', null, array( 'sync_to_woo' => 'true' ) );
 $ug_m2 = sws_test_product( 'filt20_ug_m2', 'price_f20ugm2', 1000, 'eur', null, array( 'sync_to_woo' => 'true' ) );
 $ug_m3 = sws_test_product( 'filt20_ug_m3', 'price_f20ugm3', 1000, 'eur', null, array( 'sync_to_woo' => 'true' ) );
@@ -148,12 +164,17 @@ sws_test_assert_equals( 'under-cap ratio, unapplied: archives nothing (would be 
 sws_test_assert_equals( 'under-cap ratio, unapplied: non-matching product stays published', get_post_status( $wc_ug_n ), 'publish' );
 sws_test_assert_equals( 'under-cap ratio, unapplied: matching product also stays published', get_post_status( $wc_ug_m1 ), 'publish' );
 
-// Clean up this sub-test's own products before moving on to the
-// apply_filter sub-test, which uses pm/pn1/pn2/pn3's denominator and
-// must not be contaminated by these four extra published products.
+// Clean up this sub-test's own products, and restore pm/pn1/pn2/pn3 to
+// 'publish' (their state before this sub-test hid them) before moving
+// on to the apply_filter sub-test, which needs their denominator of 4
+// back exactly as it was.
 foreach ( array( $wc_ug_m1, sws_test_call_private( $sync, 'find_existing_product_id', array( $ug_m2['id'] ) ), sws_test_call_private( $sync, 'find_existing_product_id', array( $ug_m3['id'] ) ), $wc_ug_n ) as $id ) {
 	wp_update_post( array( 'ID' => $id, 'post_status' => 'private' ) );
 }
+foreach ( array( $wc_m, $wc_n1, $wc_n2, $wc_n3 ) as $id ) {
+	wp_update_post( array( 'ID' => $id, 'post_status' => 'publish' ) );
+}
+delete_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED );
 update_option( SWS_OPTION_FILTER_ENABLED, true ); // leave as it was for the next sub-test
 $stub->products = array( $pm, $pn1, $pn2, $pn3 ); // restore for the apply_filter sub-test below
 
@@ -204,5 +225,10 @@ update_option( SWS_OPTION_FILTER_APPLIED, true ); // simulate re-applying
 update_option( SWS_OPTION_FILTER_KEY, 'sync_to_woo_v2' );
 sws_test_assert_equals( 'changing the key also resets applied to false', get_option( SWS_OPTION_FILTER_APPLIED, false ), false );
 update_option( SWS_OPTION_FILTER_KEY, 'sync_to_woo' );
+
+// Per review: must not leave the filter ON for subsequent files in the
+// same suite run (e.g. issue-21.php) -- they don't expect it enabled
+// unless they explicitly turn it on themselves.
+update_option( SWS_OPTION_FILTER_ENABLED, false );
 
 sws_test_restore_api_key( $previous_key );
