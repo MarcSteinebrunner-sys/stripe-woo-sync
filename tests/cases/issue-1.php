@@ -46,7 +46,7 @@ $others = sws_test_other_published_stripe_ids();
 // Pretend this is the ONLY previously-published synced product
 // (denominator=1) and it's no longer "seen" this run -> 1 of 1 = 100%,
 // over the 50% cap. $others stays in "seen" so real products are safe.
-$archived = sws_test_call_private( $sync, 'archive_removed_products', array( $others, 1, false, false ) );
+$archived = sws_test_call_private( $sync, 'archive_removed_products', array( $others, 1, false, $stub, false ) );
 sws_test_assert_equals( '1 of 1 (100%) is blocked by the cap -> 0 archived', $archived, 0 );
 sws_test_assert_equals( 'the product is NOT archived (status unchanged)', get_post_status( $wc_id ), 'publish' );
 $blocked = get_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED );
@@ -55,7 +55,7 @@ sws_test_assert_equals( 'blocked list has exactly 1 entry', count( $blocked ), 1
 sws_test_assert_equals( 'blocked entry names the right product', $blocked[0]['stripe_id'], $p['id'] );
 
 echo "\n=== Archive anyway (bypass_cap=true, confirmed match) archives it, including the LAST one ===\n";
-$archived = sws_test_call_private( $sync, 'archive_removed_products', array( $others, 1, true, true ) );
+$archived = sws_test_call_private( $sync, 'archive_removed_products', array( $others, 1, true, $stub, true ) );
 sws_test_assert_equals( 'bypass_cap archives the single remaining product', $archived, 1 );
 sws_test_assert_equals( 'product is now archived (draft)', get_post_status( $wc_id ), 'draft' );
 sws_test_assert_equals( 'blocked-list notice is cleared after a successful (non-blocked) run', get_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED ), false );
@@ -72,7 +72,7 @@ $wc_b = sws_test_call_private( $sync, 'find_existing_product_id', array( $pb['id
 // Step 1: preview/block with ONLY pa missing (pb still seen) -> blocked
 // list should contain pa only, denominator chosen so the cap trips.
 $seen_with_pb_only = array_merge( $others, array( $pb['id'] ) );
-$archived = sws_test_call_private( $sync, 'archive_removed_products', array( $seen_with_pb_only, 1, false, false ) );
+$archived = sws_test_call_private( $sync, 'archive_removed_products', array( $seen_with_pb_only, 1, false, $stub, false ) );
 sws_test_assert_equals( 'pa alone is blocked (1 of 1 = 100%)', $archived, 0 );
 $blocked = get_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED );
 sws_test_assert_equals( 'confirmed/blocked set is exactly [pa]', count( $blocked ), 1 );
@@ -80,14 +80,14 @@ sws_test_assert_equals( 'blocked entry is pa', $blocked[0]['stripe_id'], $pa['id
 // Step 2: before the admin clicks "Archive anyway", pb ALSO disappears
 // from Stripe (not part of what was confirmed) -> bypass must archive
 // NOTHING extra, and refresh the blocked list to include pb too.
-$archived = sws_test_call_private( $sync, 'archive_removed_products', array( $others, 1, true, true ) );
+$archived = sws_test_call_private( $sync, 'archive_removed_products', array( $others, 1, true, $stub, true ) );
 sws_test_assert_equals( 'an unconfirmed extra removal archives NOTHING via Archive anyway', $archived, 0 );
 sws_test_assert_equals( 'pa is still published (not archived without reconfirmation)', get_post_status( $wc_a ), 'publish' );
 sws_test_assert_equals( 'pb is still published (never confirmed at all)', get_post_status( $wc_b ), 'publish' );
 $blocked = get_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED );
 sws_test_assert_equals( 'the blocked list is refreshed to the new, larger set', count( $blocked ), 2 );
 // Step 3: admin re-confirms the NEW (larger) list -> now it archives both.
-$archived = sws_test_call_private( $sync, 'archive_removed_products', array( $others, 1, true, true ) );
+$archived = sws_test_call_private( $sync, 'archive_removed_products', array( $others, 1, true, $stub, true ) );
 sws_test_assert_equals( 're-confirming the updated list archives both', $archived, 2 );
 sws_test_assert_equals( 'pa archived', get_post_status( $wc_a ), 'draft' );
 sws_test_assert_equals( 'pb archived', get_post_status( $wc_b ), 'draft' );
@@ -99,7 +99,7 @@ $pc = sws_test_product( 'stay_blocked', 'price_sb1', 1000, 'eur' );
 sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $pc, $stub ) );
 $wc_c = sws_test_call_private( $sync, 'find_existing_product_id', array( $pc['id'] ) );
 // Run 1: pc disappears, denominator=1 (just pc) -> 100%, blocked.
-$archived = sws_test_call_private( $sync, 'archive_removed_products', array( $others, 1, false, false ) );
+$archived = sws_test_call_private( $sync, 'archive_removed_products', array( $others, 1, false, $stub, false ) );
 sws_test_assert_equals( 'run 1: blocked', $archived, 0 );
 sws_test_assert_equals( 'pc still published after run 1', get_post_status( $wc_c ), 'publish' );
 // Run 2: three BRAND NEW products appear (raising the denominator to 4,
@@ -114,13 +114,13 @@ sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $pd, $stub ) 
 sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $pe, $stub ) );
 sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $pf, $stub ) );
 $seen_run2 = array_merge( $others, array( $pd['id'], $pe['id'], $pf['id'] ) ); // pc still missing
-$archived = sws_test_call_private( $sync, 'archive_removed_products', array( $seen_run2, 4, false, false ) );
+$archived = sws_test_call_private( $sync, 'archive_removed_products', array( $seen_run2, 4, false, $stub, false ) );
 sws_test_assert_equals( 'run 2: pc is NOT swept in just because the ratio now looks fine', $archived, 0 );
 sws_test_assert_equals( 'pc still published after run 2 (never confirmed)', get_post_status( $wc_c ), 'publish' );
 $blocked = get_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED );
 sws_test_assert_equals( 'pc is still on the blocked list', in_array( $pc['id'], wp_list_pluck( $blocked, 'stripe_id' ), true ), true );
 // Confirming it explicitly still works.
-$archived = sws_test_call_private( $sync, 'archive_removed_products', array( $seen_run2, 4, true, true ) );
+$archived = sws_test_call_private( $sync, 'archive_removed_products', array( $seen_run2, 4, true, $stub, true ) );
 sws_test_assert_equals( 'explicit confirmation still archives pc', $archived, 1 );
 sws_test_assert_equals( 'pc archived once confirmed', get_post_status( $wc_c ), 'draft' );
 
@@ -178,6 +178,8 @@ add_filter( 'sws_stripe_client', $inject );
 $result2 = $sync2->run( 'archive_blocked', false, true );
 remove_filter( 'sws_stripe_client', $inject );
 sws_test_assert_equals( 'Archive anyway works even for the zero-active-products case', get_post_status( $wc_g ), 'draft' );
+$link_g = sws_test_call_private( $sync, 'current_payment_link_id_for', array( $wc_g ) );
+sws_test_assert_equals( 'pg\'s Payment Link was deactivated by Archive anyway', in_array( $link_g, $stub->deactivated, true ), true );
 sws_test_restore_api_key( $previous_key );
 // Other real products are restored automatically by the harness-level
 // try/finally in tests/run-tests.php, regardless of how this run ends.
@@ -208,4 +210,30 @@ $sync3->run( 'apply_filter', false, true );
 remove_filter( 'sws_stripe_client', $inject2 );
 sws_test_assert_equals( 'ph is NOT archived by apply_filter on an empty Stripe response', get_post_status( $wc_h ), 'publish' );
 sws_test_restore_api_key( $previous_key2 );
+
+echo "\n=== \"Apply filter now\" DOES deactivate the Payment Link when it legitimately archives something ===\n";
+delete_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED );
+$previous_key3 = sws_test_set_fake_api_key();
+$stub3 = new SWS_Stripe_Client_Stub();
+$pi = sws_test_product( 'apply_filter_deactivate', 'price_afd1', 1000, 'eur' );
+$pj = sws_test_product( 'apply_filter_deactivate_keep', 'price_afdk1', 1000, 'eur' );
+$stub3->products = array( $pi, $pj );
+$inject3 = function () use ( $stub3 ) { return $stub3; };
+add_filter( 'sws_stripe_client', $inject3 );
+$sync4 = new SWS_Sync();
+$sync4->run( 'test', false ); // create pi, pj -- both published
+remove_filter( 'sws_stripe_client', $inject3 );
+$wc_i = sws_test_call_private( $sync, 'find_existing_product_id', array( $pi['id'] ) );
+$link_i = sws_test_call_private( $sync, 'current_payment_link_id_for', array( $wc_i ) );
+
+// pi's metadata no longer matches the filter (pj's still does) -- a
+// legitimate, non-zero "Apply filter now" bypass that archives
+// exactly one real product.
+$stub3->products = array( $pj );
+add_filter( 'sws_stripe_client', $inject3 );
+$sync4->run( 'apply_filter', false, true );
+remove_filter( 'sws_stripe_client', $inject3 );
+sws_test_assert_equals( 'pi was archived by apply_filter', get_post_status( $wc_i ), 'draft' );
+sws_test_assert_equals( 'pi\'s Payment Link was deactivated too', in_array( $link_i, $stub3->deactivated, true ), true );
+sws_test_restore_api_key( $previous_key3 );
 
