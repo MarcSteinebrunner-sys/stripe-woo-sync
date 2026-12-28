@@ -17,7 +17,17 @@ delete_option( 'sws_stripe_api_key' );
 delete_option( 'sws_sync_interval' );
 delete_option( 'sws_last_sync_result' );
 delete_option( 'sws_last_skipped_products' );
+delete_option( 'sws_dry_run_result' );
+delete_option( 'sws_filter_enabled' );
+delete_option( 'sws_filter_meta_key' );
+delete_option( 'sws_filter_meta_value' );
+delete_option( 'sws_run_log' );
+delete_option( 'sws_consecutive_failures' );
+delete_option( 'sws_alert_email_enabled' );
+delete_option( 'sws_alert_email_to' );
+delete_option( 'sws_archive_cap_blocked' );
 delete_transient( 'sws_sync_lock' );
+delete_transient( 'sws_filter_preview' );
 
 $timestamp = wp_next_scheduled( 'sws_run_stripe_sync' );
 if ( $timestamp ) {

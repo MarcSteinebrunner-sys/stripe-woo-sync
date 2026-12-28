@@ -119,6 +119,7 @@ function sws_test_snapshot_options() {
 		SWS_OPTION_CONSECUTIVE_FAILURES,
 		SWS_OPTION_ALERT_EMAIL_ENABLED,
 		SWS_OPTION_ALERT_EMAIL_TO,
+		SWS_OPTION_ARCHIVE_CAP_BLOCKED,
 	);
 	global $wpdb;
 	$snapshot = array();
@@ -182,6 +183,43 @@ function sws_test_delete_test_products() {
 	foreach ( $query->posts as $post_id ) {
 		wp_delete_post( $post_id, true ); // true = force-delete, bypass trash entirely
 	}
+}
+
+/**
+ * Stripe IDs of every CURRENTLY PUBLISHED synced product that this
+ * suite did NOT itself create (i.e. not using SWS_TEST_ID_PREFIX) --
+ * READ-ONLY, ids only. Pass these into a "seen" array for any
+ * archive-cap test so a real product already on the dev install is
+ * never mistaken for "disappeared from Stripe" and swept into a
+ * to_archive set. Deliberately does NOT construct any fake Stripe
+ * product/price data for these -- a PREVIOUS version of this helper
+ * did, and running one of those through the real upsert path
+ * overwrote two real demo products' actual Payment Link metadata with
+ * stub-generated fake IDs.
+ *
+ * @return string[]
+ */
+function sws_test_other_published_stripe_ids() {
+	$query = new WP_Query( array(
+		'post_type'      => 'product',
+		'post_status'    => 'publish',
+		'posts_per_page' => -1,
+		'fields'         => 'ids',
+		'meta_query'     => array(
+			array(
+				'key'     => '_sws_stripe_product_id',
+				'compare' => 'EXISTS',
+			),
+		),
+	) );
+	$ids = array();
+	foreach ( $query->posts as $post_id ) {
+		$stripe_id = get_post_meta( $post_id, '_sws_stripe_product_id', true );
+		if ( 0 !== strpos( $stripe_id, SWS_TEST_ID_PREFIX ) ) {
+			$ids[] = $stripe_id;
+		}
+	}
+	return $ids;
 }
 
 class SWS_Stripe_Client_Stub extends SWS_Stripe_Client {
@@ -287,6 +325,53 @@ function sws_test_set_private( $object, $prop, $value ) {
  * Wrapped in try/finally by the bottom of this script so cleanup always
  * happens regardless of how a case file's assertions turn out.
  */
+/**
+ * Snapshot of every OTHER real published synced product's exact status
+ * and archived-by-sync meta (never the test suite's own
+ * SWS_TEST_ID_PREFIX products) -- taken once, before ANY test case
+ * runs, and restored in the harness-level try/finally below no matter
+ * which test fails or errors. A test that legitimately needs to
+ * temporarily hide a real product (e.g. the zero-active-products
+ * repro, which is inherently site-wide) can do so directly; it no
+ * longer needs its own cleanup logic, since this single snapshot
+ * covers the whole suite.
+ *
+ * @return array<int,array{post_status:string,archived_meta:string}>
+ */
+function sws_test_snapshot_other_published_products() {
+	$query = new WP_Query( array(
+		'post_type'      => 'product',
+		'post_status'    => 'any',
+		'posts_per_page' => -1,
+		'fields'         => 'ids',
+		'meta_query'     => array( array( 'key' => '_sws_stripe_product_id', 'compare' => 'EXISTS' ) ),
+	) );
+	$snapshot = array();
+	foreach ( $query->posts as $post_id ) {
+		$stripe_id = get_post_meta( $post_id, '_sws_stripe_product_id', true );
+		if ( 0 !== strpos( $stripe_id, SWS_TEST_ID_PREFIX ) ) {
+			$snapshot[ $post_id ] = array(
+				'post_status'   => get_post_status( $post_id ),
+				'archived_meta' => get_post_meta( $post_id, '_sws_archived_by_sync', true ),
+			);
+		}
+	}
+	return $snapshot;
+}
+
+function sws_test_restore_other_published_products( $snapshot ) {
+	foreach ( $snapshot as $post_id => $data ) {
+		if ( get_post_status( $post_id ) !== $data['post_status'] ) {
+			wp_update_post( array( 'ID' => $post_id, 'post_status' => $data['post_status'] ) );
+		}
+		if ( '' === $data['archived_meta'] ) {
+			delete_post_meta( $post_id, '_sws_archived_by_sync' );
+		} else {
+			update_post_meta( $post_id, '_sws_archived_by_sync', $data['archived_meta'] );
+		}
+	}
+}
+
 function sws_test_run_all() {
 	global $sws_test_failures;
 	$sws_test_failures = 0;
@@ -304,10 +389,20 @@ function sws_test_run_all() {
 }
 
 $sws_test_option_snapshot = sws_test_snapshot_options();
+$sws_test_other_products_snapshot = sws_test_snapshot_other_published_products();
+// Force the metadata filter OFF for the duration of the suite,
+// regardless of what the shop currently has configured -- every test
+// product is created without sync_to_woo metadata, so a shop that has
+// the filter turned ON would otherwise see its own test products
+// filtered out and fail 3+ assertions for a reason that has nothing to
+// do with the code under test. The snapshot above already restores
+// the real setting afterward.
+update_option( SWS_OPTION_FILTER_ENABLED, false );
 try {
 	sws_test_run_all();
 } finally {
 	sws_test_delete_test_products();
+	sws_test_restore_other_published_products( $sws_test_other_products_snapshot );
 	sws_test_restore_options( $sws_test_option_snapshot );
 }
 

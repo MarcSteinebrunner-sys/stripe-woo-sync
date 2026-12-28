@@ -32,6 +32,7 @@ define( 'SWS_OPTION_RUN_LOG', 'sws_run_log' );
 define( 'SWS_OPTION_CONSECUTIVE_FAILURES', 'sws_consecutive_failures' );
 define( 'SWS_OPTION_ALERT_EMAIL_ENABLED', 'sws_alert_email_enabled' );
 define( 'SWS_OPTION_ALERT_EMAIL_TO', 'sws_alert_email_to' );
+define( 'SWS_OPTION_ARCHIVE_CAP_BLOCKED', 'sws_archive_cap_blocked' );
 
 require_once __DIR__ . '/class-sws-crypto.php';
 require_once __DIR__ . '/class-sws-sync.php';
@@ -483,6 +484,27 @@ function sws_render_tab_sync() {
 		</div>
 	<?php endif; ?>
 
+	<?php
+	$blocked = get_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED );
+	if ( $blocked ) :
+		?>
+		<div class="notice notice-warning inline">
+			<p>
+				<strong><?php echo count( $blocked ); ?> product(s) are blocked from being archived</strong> by the safety cap (more than <?php echo (int) ( SWS_Sync::MAX_ARCHIVE_FRACTION * 100 ); ?>% of previously-published products would be archived in one run). Nothing has changed for these yet:
+			</p>
+			<ul style="list-style: disc; margin-left: 20px;">
+				<?php foreach ( $blocked as $item ) : ?>
+					<li><?php echo esc_html( $item['name'] ); ?> (<code><?php echo esc_html( $item['stripe_id'] ); ?></code>)</li>
+				<?php endforeach; ?>
+			</ul>
+			<form method="post" onsubmit="return confirm('Archive these <?php echo count( $blocked ); ?> product(s) now, bypassing the safety cap? This sets them to draft, it does not delete them.');">
+				<?php wp_nonce_field( 'sws_archive_blocked', 'sws_archive_blocked_nonce' ); ?>
+				<input type="hidden" name="sws_action" value="archive_blocked" />
+				<?php submit_button( 'Archive anyway', 'secondary', 'submit', false ); ?>
+			</form>
+		</div>
+	<?php endif; ?>
+
 	<form method="post" action="options.php">
 		<?php settings_fields( 'sws_sync_group' ); ?>
 		<table class="form-table">
@@ -530,6 +552,9 @@ function sws_format_run_notice( $result, $is_dry_run ) {
 	if ( 'success' === $status ) {
 		if ( $is_dry_run ) {
 			return '<div class="notice notice-success"><p>Dry run complete — nothing was changed, see the preview above.</p></div>';
+		}
+		if ( ! empty( $result['archive_confirmation_outdated'] ) ) {
+			return '<div class="notice notice-warning"><p>The list of affected products changed since you confirmed it — nothing was archived. Review the updated list below and confirm again.</p></div>';
 		}
 		return '<div class="notice notice-success"><p>Stripe sync executed manually.</p></div>';
 	}
@@ -579,6 +604,21 @@ function sws_handle_manual_run() {
 		$result = $sync->run( 'manual', true );
 		add_action( 'admin_notices', function () use ( $result ) {
 			echo sws_format_run_notice( $result, true );
+		} );
+	} elseif ( 'archive_blocked' === $_POST['sws_action']
+		&& isset( $_POST['sws_archive_blocked_nonce'] )
+		&& wp_verify_nonce( $_POST['sws_archive_blocked_nonce'], 'sws_archive_blocked' )
+	) {
+		// The admin just saw and confirmed the exact blocked list in the
+		// notice above (name + Stripe ID per product) — safe to bypass
+		// the archive-fraction cap for this one deliberate run. A real
+		// sync still runs (not just a blind archive of the stale list),
+		// so anything that changed on Stripe since the cap blocked it is
+		// picked up correctly too.
+		$sync   = new SWS_Sync();
+		$result = $sync->run( 'archive_blocked', false, true );
+		add_action( 'admin_notices', function () use ( $result ) {
+			echo sws_format_run_notice( $result, false );
 		} );
 	}
 }
