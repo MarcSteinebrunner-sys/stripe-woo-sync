@@ -447,6 +447,13 @@ function sws_handle_preview_filter() {
 	$result['key']          = $key;
 	$result['value']        = $value;
 	$result['confirm_hash'] = sws_confirm_hash( $result['to_archive_ids'] );
+	// Per review: don't store the full Stripe product list in the
+	// transient -- nothing reads it back out of there (the handler
+	// re-fetches its own copy via $current when it actually needs it).
+	// With a large catalog this could otherwise balloon the stored
+	// transient considerably, which matters for sites using a
+	// persistent object cache with a size limit.
+	unset( $result['products'] );
 	set_transient( 'sws_filter_preview', $result, 5 * MINUTE_IN_SECONDS );
 }
 add_action( 'admin_init', 'sws_handle_preview_filter' );
@@ -490,6 +497,7 @@ function sws_handle_apply_filter() {
 				$result['key']          = $key;
 				$result['value']        = $value;
 				$result['confirm_hash'] = sws_confirm_hash( $result['to_archive_ids'] );
+				unset( $result['products'] ); // see sws_handle_preview_filter()
 				set_transient( 'sws_filter_preview', $result, 5 * MINUTE_IN_SECONDS );
 			}
 		}
@@ -520,7 +528,7 @@ function sws_handle_apply_filter() {
 	}
 
 	// (d) the submitted hash must match exactly what the preview stored.
-	$submitted_hash = isset( $_POST['sws_confirm_hash'] ) ? (string) $_POST['sws_confirm_hash'] : '';
+	$submitted_hash = isset( $_POST['sws_confirm_hash'] ) && is_string( $_POST['sws_confirm_hash'] ) ? $_POST['sws_confirm_hash'] : '';
 	if ( '' === $submitted_hash || ! isset( $preview['confirm_hash'] ) || ! hash_equals( $preview['confirm_hash'], $submitted_hash ) ) {
 		$refuse( 'The preview could not be confirmed — nothing was archived. Preview the impact again, then apply.' );
 		return;
@@ -761,7 +769,7 @@ function sws_handle_manual_run() {
 		// submitted matches EXACTLY what's currently stored.
 		$current_blocked      = get_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED, array() );
 		$current_blocked_hash = sws_confirm_hash( wp_list_pluck( (array) $current_blocked, 'post_id' ) );
-		$submitted_hash       = isset( $_POST['sws_confirm_hash'] ) ? (string) $_POST['sws_confirm_hash'] : '';
+		$submitted_hash       = isset( $_POST['sws_confirm_hash'] ) && is_string( $_POST['sws_confirm_hash'] ) ? $_POST['sws_confirm_hash'] : '';
 
 		if ( '' === $submitted_hash || ! hash_equals( $current_blocked_hash, $submitted_hash ) ) {
 			add_action( 'admin_notices', function () {
