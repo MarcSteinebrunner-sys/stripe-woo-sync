@@ -34,6 +34,24 @@ define( 'SWS_OPTION_ALERT_EMAIL_ENABLED', 'sws_alert_email_enabled' );
 define( 'SWS_OPTION_ALERT_EMAIL_TO', 'sws_alert_email_to' );
 define( 'SWS_OPTION_ARCHIVE_CAP_BLOCKED', 'sws_archive_cap_blocked' );
 
+/**
+ * Stable, order-independent hash of a set of IDs. Used to verify that
+ * the product set a form submits matches exactly the set the admin
+ * confirmed when the page rendered -- for both the Filter tab's "Apply
+ * filter now" (issue #21) and the Sync tab's "Archive anyway" (issue
+ * #33), the admin's confirmation is only valid for the EXACT list they
+ * saw, not whatever happens to be stored/true by the time the request
+ * is handled (which a cron run can have changed in between).
+ *
+ * @param array $ids
+ * @return string sha1 hex digest
+ */
+function sws_confirm_hash( array $ids ) {
+	$ids = array_map( 'strval', $ids );
+	sort( $ids );
+	return sha1( implode( ',', $ids ) );
+}
+
 require_once __DIR__ . '/class-sws-crypto.php';
 require_once __DIR__ . '/class-sws-sync.php';
 
@@ -383,6 +401,7 @@ function sws_render_tab_filter() {
 			<form method="post" onsubmit="return confirm('Archive <?php echo (int) $preview['would_archive']; ?> product(s) that do not match the filter? This sets them to draft, it does not delete them.');">
 				<?php wp_nonce_field( 'sws_apply_filter', 'sws_apply_filter_nonce' ); ?>
 				<input type="hidden" name="sws_action" value="apply_filter" />
+				<input type="hidden" name="sws_confirm_hash" value="<?php echo esc_attr( $preview['confirm_hash'] ?? '' ); ?>" />
 				<?php submit_button( 'Apply filter now', 'primary', 'submit', false ); ?>
 			</form>
 		<?php elseif ( is_wp_error( $preview ) ) : ?>
@@ -406,15 +425,23 @@ function sws_handle_preview_filter() {
 		return;
 	}
 
-	$api_key = sws_get_stripe_api_key();
-	if ( empty( $api_key ) ) {
-		set_transient( 'sws_filter_preview', new WP_Error( 'no_key', 'No Stripe API key configured.' ), 60 );
+	$client = apply_filters( 'sws_stripe_client', new SWS_Stripe_Client( $api_key ), $api_key );
+	$sync   = new SWS_Sync();
+	$key    = get_option( SWS_OPTION_FILTER_KEY, 'sync_to_woo' );
+	$value  = get_option( SWS_OPTION_FILTER_VALUE, 'true' );
+	$result = $sync->preview_filter_impact( $client, $key, $value );
+	if ( is_wp_error( $result ) ) {
+		set_transient( 'sws_filter_preview', $result, 5 * MINUTE_IN_SECONDS );
 		return;
 	}
-
-	$client = new SWS_Stripe_Client( $api_key );
-	$sync   = new SWS_Sync();
-	$result = $sync->preview_filter_impact( $client, get_option( SWS_OPTION_FILTER_KEY, 'sync_to_woo' ), get_option( SWS_OPTION_FILTER_VALUE, 'true' ) );
+	// Issue #21: the preview must carry enough to be VERIFIED again at
+	// apply time -- the exact key/value it was built with, and a hash of
+	// the exact product-ID set it found, so "Apply filter now" can refuse
+	// if either has changed since this moment instead of blindly trusting
+	// the page the admin is looking at.
+	$result['key']          = $key;
+	$result['value']        = $value;
+	$result['confirm_hash'] = sws_confirm_hash( $result['to_archive_ids'] );
 	set_transient( 'sws_filter_preview', $result, 5 * MINUTE_IN_SECONDS );
 }
 add_action( 'admin_init', 'sws_handle_preview_filter' );
@@ -425,6 +452,13 @@ add_action( 'admin_init', 'sws_handle_preview_filter' );
  * admin already saw and confirmed the exact count via the preview step
  * immediately before this, so the usual "this looks suspicious" guard
  * would only be in the way here.
+ *
+ * Issue #21: that trust was previously unverified -- the server never
+ * checked that a preview even existed, that it matched the CURRENT
+ * filter settings, or that the set of products to archive hadn't
+ * changed since. All of that is verified now; any failure refuses to
+ * run anything, refreshes the preview with current numbers, and asks
+ * for a fresh confirmation instead.
  */
 function sws_handle_apply_filter() {
 	if ( ! ( isset( $_POST['sws_action'] ) && 'apply_filter' === $_POST['sws_action']
@@ -435,9 +469,89 @@ function sws_handle_apply_filter() {
 		return;
 	}
 
-	$sync = new SWS_Sync();
+	$refuse = function ( $message ) {
+		delete_transient( 'sws_filter_preview' );
+		// Refresh with a current preview immediately, so the page the
+		// admin is redirected back to shows up-to-date numbers rather
+		// than nothing at all.
+		$api_key = sws_get_stripe_api_key();
+		if ( ! empty( $api_key ) ) {
+			$client = apply_filters( 'sws_stripe_client', new SWS_Stripe_Client( $api_key ), $api_key );
+			$sync   = new SWS_Sync();
+			$key    = get_option( SWS_OPTION_FILTER_KEY, 'sync_to_woo' );
+			$value  = get_option( SWS_OPTION_FILTER_VALUE, 'true' );
+			$result = $sync->preview_filter_impact( $client, $key, $value );
+			if ( ! is_wp_error( $result ) ) {
+				$result['key']          = $key;
+				$result['value']        = $value;
+				$result['confirm_hash'] = sws_confirm_hash( $result['to_archive_ids'] );
+				set_transient( 'sws_filter_preview', $result, 5 * MINUTE_IN_SECONDS );
+			}
+		}
+		add_action( 'admin_notices', function () use ( $message ) {
+			echo '<div class="notice notice-warning"><p>' . esc_html( $message ) . '</p></div>';
+		} );
+	};
+
+	// (a) the filter itself must currently be enabled.
+	if ( ! get_option( SWS_OPTION_FILTER_ENABLED, false ) ) {
+		$refuse( 'The filter is disabled — nothing was archived. Enable it first if you want to apply it.' );
+		return;
+	}
+
+	// (b) a preview must exist and not be an error.
+	$preview = get_transient( 'sws_filter_preview' );
+	if ( empty( $preview ) || is_wp_error( $preview ) || ! is_array( $preview ) ) {
+		$refuse( 'No valid preview found (missing or expired) — nothing was archived. Preview the impact again, then apply.' );
+		return;
+	}
+
+	// (c) the preview's key/value must match the CURRENT settings exactly.
+	if ( ( $preview['key'] ?? null ) !== get_option( SWS_OPTION_FILTER_KEY, 'sync_to_woo' )
+		|| ( $preview['value'] ?? null ) !== get_option( SWS_OPTION_FILTER_VALUE, 'true' )
+	) {
+		$refuse( 'The filter settings changed since you previewed — nothing was archived. Review the updated numbers below and apply again.' );
+		return;
+	}
+
+	// (d) the submitted hash must match exactly what the preview stored.
+	$submitted_hash = isset( $_POST['sws_confirm_hash'] ) ? (string) $_POST['sws_confirm_hash'] : '';
+	if ( '' === $submitted_hash || ! isset( $preview['confirm_hash'] ) || ! hash_equals( $preview['confirm_hash'], $submitted_hash ) ) {
+		$refuse( 'The preview could not be confirmed — nothing was archived. Preview the impact again, then apply.' );
+		return;
+	}
+
+	// (e) the ACTUAL set to archive right now must still be exactly what
+	// was previewed -- re-fetches Stripe fresh, so anything that changed
+	// in the meantime (on Stripe, or in WooCommerce) is caught here too.
+	$api_key = sws_get_stripe_api_key();
+	if ( empty( $api_key ) ) {
+		$refuse( 'No Stripe API key configured — nothing was archived.' );
+		return;
+	}
+	$client  = apply_filters( 'sws_stripe_client', new SWS_Stripe_Client( $api_key ), $api_key );
+	$sync    = new SWS_Sync();
+	$current = $sync->preview_filter_impact( $client, get_option( SWS_OPTION_FILTER_KEY, 'sync_to_woo' ), get_option( SWS_OPTION_FILTER_VALUE, 'true' ) );
+	if ( is_wp_error( $current ) ) {
+		$refuse( 'Could not re-verify the preview against Stripe — nothing was archived: ' . $current->get_error_message() );
+		return;
+	}
+	$current_hash = sws_confirm_hash( $current['to_archive_ids'] );
+	if ( ! hash_equals( $preview['confirm_hash'], $current_hash ) ) {
+		$refuse( 'The set of products to archive changed since you previewed — nothing was archived. Review the updated numbers below and apply again.' );
+		return;
+	}
+
+	// All checks passed -- the admin's confirmation is still valid.
 	$sync->run( 'apply_filter', false, true );
 	delete_transient( 'sws_filter_preview' );
+
+	// Issue #20's SWS_OPTION_FILTER_APPLIED constant may not exist yet if
+	// that fix hasn't merged -- guard so this never fatals either way.
+	if ( defined( 'SWS_OPTION_FILTER_APPLIED' ) ) {
+		update_option( SWS_OPTION_FILTER_APPLIED, true );
+	}
+
 	add_action( 'admin_notices', function () {
 		echo '<div class="notice notice-success"><p>Filter applied — see the Table/Log tabs for the result.</p></div>';
 	} );
@@ -497,9 +611,19 @@ function sws_render_tab_sync() {
 					<li><?php echo esc_html( $item['name'] ); ?> (<code><?php echo esc_html( $item['stripe_id'] ); ?></code>)</li>
 				<?php endforeach; ?>
 			</ul>
+			<?php
+			// Issue #33: the admin's confirmation is only valid for the
+			// EXACT list rendered right here, right now -- a cron run
+			// between this page load and the click below could otherwise
+			// extend the stored list unnoticed, and the old handler would
+			// bypass the cap against whatever was CURRENTLY stored instead
+			// of what was actually shown and confirmed.
+			$blocked_hash = sws_confirm_hash( wp_list_pluck( $blocked, 'post_id' ) );
+			?>
 			<form method="post" onsubmit="return confirm('Archive these <?php echo count( $blocked ); ?> product(s) now, bypassing the safety cap? This sets them to draft, it does not delete them.');">
 				<?php wp_nonce_field( 'sws_archive_blocked', 'sws_archive_blocked_nonce' ); ?>
 				<input type="hidden" name="sws_action" value="archive_blocked" />
+				<input type="hidden" name="sws_confirm_hash" value="<?php echo esc_attr( $blocked_hash ); ?>" />
 				<?php submit_button( 'Archive anyway', 'secondary', 'submit', false ); ?>
 			</form>
 		</div>
@@ -609,17 +733,33 @@ function sws_handle_manual_run() {
 		&& isset( $_POST['sws_archive_blocked_nonce'] )
 		&& wp_verify_nonce( $_POST['sws_archive_blocked_nonce'], 'sws_archive_blocked' )
 	) {
-		// The admin just saw and confirmed the exact blocked list in the
-		// notice above (name + Stripe ID per product) — safe to bypass
-		// the archive-fraction cap for this one deliberate run. A real
-		// sync still runs (not just a blind archive of the stale list),
-		// so anything that changed on Stripe since the cap blocked it is
-		// picked up correctly too.
-		$sync   = new SWS_Sync();
-		$result = $sync->run( 'archive_blocked', false, true );
-		add_action( 'admin_notices', function () use ( $result ) {
-			echo sws_format_run_notice( $result, false );
-		} );
+		// Issue #33: re-read the blocked list FRESH, right now, rather
+		// than trusting that it's still the same one the admin saw
+		// rendered -- a cron run between page-load and this click could
+		// have extended it unnoticed. Only bypass the cap if what's
+		// submitted matches EXACTLY what's currently stored.
+		$current_blocked      = get_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED, array() );
+		$current_blocked_hash = sws_confirm_hash( wp_list_pluck( (array) $current_blocked, 'post_id' ) );
+		$submitted_hash       = isset( $_POST['sws_confirm_hash'] ) ? (string) $_POST['sws_confirm_hash'] : '';
+
+		if ( '' === $submitted_hash || ! hash_equals( $current_blocked_hash, $submitted_hash ) ) {
+			add_action( 'admin_notices', function () {
+				echo '<div class="notice notice-warning"><p>The list of blocked products changed since you loaded this page — nothing was archived. Review the updated list below and confirm again.</p></div>';
+			} );
+		} else {
+			// The admin just saw and confirmed the exact blocked list in
+			// the notice above (name + Stripe ID per product, and now
+			// verified against what's currently stored too) — safe to
+			// bypass the archive-fraction cap for this one deliberate
+			// run. A real sync still runs (not just a blind archive of
+			// the stale list), so anything that changed on Stripe since
+			// the cap blocked it is picked up correctly too.
+			$sync   = new SWS_Sync();
+			$result = $sync->run( 'archive_blocked', false, true );
+			add_action( 'admin_notices', function () use ( $result ) {
+				echo sws_format_run_notice( $result, false );
+			} );
+		}
 	}
 }
 add_action( 'admin_init', 'sws_handle_manual_run' );

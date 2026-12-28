@@ -657,7 +657,7 @@ class SWS_Sync {
 	 * @param SWS_Stripe_Client $client
 	 * @param string            $key
 	 * @param string            $value
-	 * @return array|WP_Error array('matching' => int, 'would_archive' => int, 'total_published' => int)
+	 * @return array|WP_Error array('matching' => int, 'would_archive' => int, 'total_published' => int, 'to_archive_ids' => int[])
 	 */
 	public function preview_filter_impact( $client, $key, $value ) {
 		$products = $client->list_active_products();
@@ -686,18 +686,19 @@ class SWS_Sync {
 			),
 		) );
 
-		$would_archive = 0;
+		$to_archive_ids = array();
 		foreach ( $query->posts as $post_id ) {
 			$stripe_id = get_post_meta( $post_id, '_sws_stripe_product_id', true );
 			if ( ! in_array( $stripe_id, $matching_ids, true ) ) {
-				$would_archive++;
+				$to_archive_ids[] = $post_id;
 			}
 		}
 
 		return array(
 			'matching'        => count( $matching_ids ),
-			'would_archive'   => $would_archive,
+			'would_archive'   => count( $to_archive_ids ),
 			'total_published' => count( $query->posts ),
+			'to_archive_ids'  => $to_archive_ids,
 		);
 	}
 
