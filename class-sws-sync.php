@@ -103,8 +103,19 @@ class SWS_Sync {
 	 * @param bool   $bypass_archive_cap  Skip the MAX_ARCHIVE_FRACTION safety
 	 *                                    check — only for an explicit,
 	 *                                    admin-confirmed one-off action.
+	 * @param array|null $products_override  Issue #21: use this EXACT,
+	 *                                    already-fetched Stripe product list
+	 *                                    instead of fetching Stripe again.
+	 *                                    Only ever passed by the "Apply
+	 *                                    filter now" handler, reusing the
+	 *                                    fetch it just verified the admin's
+	 *                                    confirmation against — closes the
+	 *                                    window a second, independent fetch
+	 *                                    would otherwise leave for Stripe to
+	 *                                    change in between verifying and
+	 *                                    acting.
 	 */
-	public function run( $trigger = 'cron', $dry_run = false, $bypass_archive_cap = false ) {
+	public function run( $trigger = 'cron', $dry_run = false, $bypass_archive_cap = false, $products_override = null ) {
 		global $wpdb;
 		$this->archive_confirmation_outdated = false;
 
@@ -126,7 +137,7 @@ class SWS_Sync {
 		$this->dry_run = $dry_run;
 
 		try {
-			$result = $this->run_locked( $trigger, $bypass_archive_cap );
+			$result = $this->run_locked( $trigger, $bypass_archive_cap, $products_override );
 		} finally {
 			$wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) );
 		}
@@ -134,7 +145,7 @@ class SWS_Sync {
 		return $result;
 	}
 
-	private function run_locked( $trigger, $bypass_archive_cap ) {
+	private function run_locked( $trigger, $bypass_archive_cap, $products_override = null ) {
 		$api_key = sws_get_stripe_api_key();
 
 		if ( empty( $api_key ) ) {
@@ -154,7 +165,7 @@ class SWS_Sync {
 		// this through the full run() path and the admin handlers, not
 		// just individual methods.
 		$client   = apply_filters( 'sws_stripe_client', new SWS_Stripe_Client( $api_key ), $api_key );
-		$products = $client->list_active_products();
+		$products = null !== $products_override ? $products_override : $client->list_active_products();
 
 		// CRITICAL: an API error (revoked key, network issue, Stripe outage)
 		// must NOT be treated as "the shop now has zero/fewer products".
@@ -683,7 +694,7 @@ class SWS_Sync {
 	 * @param SWS_Stripe_Client $client
 	 * @param string            $key
 	 * @param string            $value
-	 * @return array|WP_Error array('matching' => int, 'would_archive' => int, 'total_published' => int)
+	 * @return array|WP_Error array('matching' => int, 'would_archive' => int, 'total_published' => int, 'to_archive_ids' => int[])
 	 */
 	public function preview_filter_impact( $client, $key, $value ) {
 		$products = $client->list_active_products();
@@ -712,18 +723,26 @@ class SWS_Sync {
 			),
 		) );
 
-		$would_archive = 0;
+		$to_archive_ids = array();
 		foreach ( $query->posts as $post_id ) {
 			$stripe_id = get_post_meta( $post_id, '_sws_stripe_product_id', true );
 			if ( ! in_array( $stripe_id, $matching_ids, true ) ) {
-				$would_archive++;
+				$to_archive_ids[] = $post_id;
 			}
 		}
 
 		return array(
 			'matching'        => count( $matching_ids ),
-			'would_archive'   => $would_archive,
+			'would_archive'   => count( $to_archive_ids ),
 			'total_published' => count( $query->posts ),
+			'to_archive_ids'  => $to_archive_ids,
+			// Issue #21: the EXACT Stripe product list this preview was
+			// computed from. Handing this straight to run() lets the
+			// actual apply reuse this one fetch instead of fetching
+			// Stripe a second time -- which would otherwise leave a
+			// window between "we just verified X" and "we act on
+			// whatever Stripe says NOW" for Stripe to change in.
+			'products'        => $products,
 		);
 	}
 
