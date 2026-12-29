@@ -589,14 +589,12 @@ function sws_handle_apply_filter() {
 	$result = $sync->run( 'apply_filter', false, true, $current['products'] );
 	delete_transient( 'sws_filter_preview' );
 
-	// Issue #20's SWS_OPTION_FILTER_APPLIED constant may not exist yet if
-	// that fix hasn't merged -- guard so this never fatals either way.
 	// Only mark it applied if the run actually SUCCEEDED -- a lock_error,
 	// already_running, no_api_key, woocommerce_inactive, or an internal
 	// error must never be recorded as "the filter is now applied": that
 	// would leave non-matching products ungoverned by archiving on every
 	// later regular run while the admin believes it's in effect.
-	if ( defined( 'SWS_OPTION_FILTER_APPLIED' ) && 'success' === ( $result['status'] ?? null ) ) {
+	if ( 'success' === ( $result['status'] ?? null ) ) {
 		update_option( SWS_OPTION_FILTER_APPLIED, true );
 	}
 
