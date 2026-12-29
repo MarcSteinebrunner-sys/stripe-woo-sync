@@ -33,6 +33,7 @@ define( 'SWS_OPTION_CONSECUTIVE_FAILURES', 'sws_consecutive_failures' );
 define( 'SWS_OPTION_ALERT_EMAIL_ENABLED', 'sws_alert_email_enabled' );
 define( 'SWS_OPTION_ALERT_EMAIL_TO', 'sws_alert_email_to' );
 define( 'SWS_OPTION_ARCHIVE_CAP_BLOCKED', 'sws_archive_cap_blocked' );
+define( 'SWS_OPTION_FILTER_APPLIED', 'sws_filter_applied' );
 
 /**
  * Stable, order-independent hash of a set of IDs. Used to verify that
@@ -146,6 +147,26 @@ function sws_register_settings() {
 	register_setting( 'sws_log_group', SWS_OPTION_ALERT_EMAIL_TO, array( 'sanitize_callback' => 'sanitize_email' ) );
 }
 add_action( 'admin_init', 'sws_register_settings' );
+
+/**
+ * Issue #20: changing ANY filter setting (turning it on/off, or editing
+ * the key/value) must require a fresh "Apply filter now" confirmation
+ * before it's allowed to archive anything again -- the previous
+ * confirmation was for a specific key/value/on-off combination that no
+ * longer holds. Covers both "option already existed and its value
+ * changed" (update_option_*) and "option didn't exist yet, just created"
+ * (add_option_*, e.g. the very first time the filter is turned on).
+ */
+function sws_reset_filter_confirmation() {
+	delete_option( SWS_OPTION_FILTER_APPLIED );
+	delete_transient( 'sws_filter_preview' );
+}
+add_action( 'update_option_' . SWS_OPTION_FILTER_ENABLED, 'sws_reset_filter_confirmation' );
+add_action( 'add_option_' . SWS_OPTION_FILTER_ENABLED, 'sws_reset_filter_confirmation' );
+add_action( 'update_option_' . SWS_OPTION_FILTER_KEY, 'sws_reset_filter_confirmation' );
+add_action( 'add_option_' . SWS_OPTION_FILTER_KEY, 'sws_reset_filter_confirmation' );
+add_action( 'update_option_' . SWS_OPTION_FILTER_VALUE, 'sws_reset_filter_confirmation' );
+add_action( 'add_option_' . SWS_OPTION_FILTER_VALUE, 'sws_reset_filter_confirmation' );
 
 function sws_render_settings_page() {
 	if ( ! current_user_can( 'manage_woocommerce' ) ) {
@@ -380,7 +401,12 @@ function sws_render_tab_filter() {
 
 	<?php if ( $enabled ) : ?>
 		<h2 style="margin-top: 30px;">Apply the filter</h2>
-		<p>Turning this setting on by itself does <strong>not</strong> archive anything yet &mdash; preview the impact first, then apply it explicitly.</p>
+		<p>Turning this setting on (or editing the key/value) does <strong>not</strong> archive anything by itself &mdash; preview the impact first, then apply it explicitly below. Regular syncs (cron, manual "Sync now") never archive a product just because it stopped matching the filter, until you do this at least once.</p>
+		<?php if ( get_option( SWS_OPTION_FILTER_APPLIED, false ) ) : ?>
+			<p class="description">The filter has been applied with the CURRENT key/value. From now on, every regular sync treats a non-matching product exactly like one removed from Stripe &mdash; it gets archived normally, no further confirmation needed, unless you change the key/value (or turn the filter off and on again), which asks for a fresh confirmation.</p>
+		<?php else : ?>
+			<p class="description">The filter has <strong>not</strong> been applied yet (or a setting changed since the last time it was) &mdash; nothing is being archived because of it on regular syncs right now.</p>
+		<?php endif; ?>
 		<form method="post">
 			<?php wp_nonce_field( 'sws_preview_filter', 'sws_preview_filter_nonce' ); ?>
 			<input type="hidden" name="sws_action" value="preview_filter" />
