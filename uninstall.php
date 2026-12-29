@@ -26,6 +26,7 @@ delete_option( 'sws_consecutive_failures' );
 delete_option( 'sws_alert_email_enabled' );
 delete_option( 'sws_alert_email_to' );
 delete_option( 'sws_archive_cap_blocked' );
+delete_option( 'sws_filter_applied' );
 delete_transient( 'sws_sync_lock' );
 delete_transient( 'sws_filter_preview' );
 

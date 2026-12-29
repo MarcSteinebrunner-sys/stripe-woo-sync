@@ -168,12 +168,15 @@ class SWS_Sync {
 		}
 
 		$filter_enabled = (bool) get_option( SWS_OPTION_FILTER_ENABLED, false );
-		$matching       = array();
-		$filtered_out   = 0;
+		$filter_applied = (bool) get_option( SWS_OPTION_FILTER_APPLIED, false );
+		$matching         = array();
+		$filtered_out     = 0;
+		$filtered_out_ids = array();
 
 		foreach ( $products as $stripe_product ) {
 			if ( $filter_enabled && ! $this->matches_metadata_filter( $stripe_product ) ) {
 				$filtered_out++;
+				$filtered_out_ids[] = $stripe_product['id'];
 				continue;
 			}
 			$matching[] = $stripe_product;
@@ -225,6 +228,19 @@ class SWS_Sync {
 		$seen_stripe_ids = array();
 		$skipped_items   = array();
 
+		if ( $filter_enabled && ! $filter_applied && 'apply_filter' !== $trigger ) {
+			// The filter hasn't been explicitly applied yet (issue #20) --
+			// turning the setting on by itself, or a regular cron/manual
+			// run while it's on but unapplied, must NEVER archive a
+			// product just because it doesn't match it. Only an explicit
+			// "Apply filter now" run (trigger 'apply_filter') is allowed
+			// to actually enact the filter's archiving effect. Until
+			// then, every filtered-out product is treated as still
+			// "seen" so the normal archive-removed-products logic below
+			// leaves it alone, exactly as if the filter weren't on.
+			$seen_stripe_ids = array_merge( $seen_stripe_ids, $filtered_out_ids );
+		}
+
 		foreach ( $matching as $stripe_product ) {
 			$seen_stripe_ids[] = $stripe_product['id'];
 			try {
@@ -257,6 +273,16 @@ class SWS_Sync {
 		}
 
 		$archived = $this->archive_removed_products( $seen_stripe_ids, $previously_published_count, $bypass_archive_cap, $client, 'archive_blocked' === $trigger );
+
+		// "Apply filter now" succeeding (no error, whatever it archived)
+		// IS the explicit confirmation issue #20 requires -- from this
+		// point on, the filter actively governs archiving on every
+		// later regular run too (a product that later loses the flag
+		// gets archived normally, same as any other disappeared
+		// product; this is deliberate and documented on the Filter tab).
+		if ( 'apply_filter' === $trigger && $filter_enabled && ! $this->dry_run ) {
+			update_option( SWS_OPTION_FILTER_APPLIED, true );
+		}
 
 		return $this->finish_run( $trigger, array(
 			'fetched'      => count( $products ),

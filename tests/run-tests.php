@@ -120,6 +120,7 @@ function sws_test_snapshot_options() {
 		SWS_OPTION_ALERT_EMAIL_ENABLED,
 		SWS_OPTION_ALERT_EMAIL_TO,
 		SWS_OPTION_ARCHIVE_CAP_BLOCKED,
+		SWS_OPTION_FILTER_APPLIED,
 	);
 	global $wpdb;
 	$snapshot = array();
