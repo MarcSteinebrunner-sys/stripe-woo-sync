@@ -607,9 +607,9 @@ class SWS_Sync {
 			$result = $client->deactivate_payment_link( $link_id );
 			if ( is_wp_error( $result ) ) {
 				$this->log( "Failed to deactivate Payment Link {$link_id} while archiving product #{$post_id}: " . $result->get_error_message() . ' — will retry on the next run.' );
-				update_post_meta( $post_id, '_sws_pending_deactivation_link_id', $link_id );
+				$this->queue_pending_deactivation( $post_id, $link_id );
 			} else {
-				delete_post_meta( $post_id, '_sws_pending_deactivation_link_id' );
+				$this->clear_pending_deactivation( $post_id, $link_id );
 			}
 			// Marks that THIS link, for THIS price, was deactivated by an
 			// archive — resolve_payment_link() checks this so a later
@@ -632,6 +632,71 @@ class SWS_Sync {
 		$price_id       = get_post_meta( $post_id, '_sws_stripe_price_id', true );
 		$links_by_price = (array) get_post_meta( $post_id, '_sws_payment_links_by_price', true );
 		return $price_id && isset( $links_by_price[ $price_id ] ) ? $links_by_price[ $price_id ] : null;
+	}
+
+	/**
+	 * Issue #5: `_sws_pending_deactivation_link_id` used to store a
+	 * single scalar link ID — a SECOND failed deactivation (for a
+	 * DIFFERENT link on the same product) silently overwrote the
+	 * first, losing track of it forever. These three helpers make it a
+	 * list instead, transparently migrating an old scalar value if one
+	 * is still on record from before this fix.
+	 *
+	 * @param int $post_id
+	 * @return string[] Pending deactivation link IDs (deduplicated).
+	 */
+	private function pending_deactivation_link_ids( $post_id ) {
+		$raw = get_post_meta( $post_id, '_sws_pending_deactivation_link_id', true );
+		if ( is_array( $raw ) ) {
+			return array_values( array_unique( array_filter( $raw ) ) );
+		}
+		return $raw ? array( $raw ) : array();
+	}
+
+	/**
+	 * Queues a link for a deactivation retry on a later run. Does NOT
+	 * decide whether that's currently safe (e.g. whether this link is
+	 * the product's active one right now) — callers already know their
+	 * own context for that; see archive_single_product() and
+	 * upsert_woocommerce_product() for why. The actual "never
+	 * deactivate the current link" guarantee (issue #5's first
+	 * acceptance criterion) lives in the CONSUMING code instead:
+	 * retry_pending_link_deactivations() and resolve_payment_link()'s
+	 * own early retry pass both check this at retry time, which is
+	 * when it actually matters (the "current" link can change between
+	 * when something is queued and when it's retried).
+	 *
+	 * @param int    $post_id
+	 * @param string $link_id
+	 */
+	private function queue_pending_deactivation( $post_id, $link_id ) {
+		if ( ! $link_id ) {
+			return;
+		}
+		$pending = $this->pending_deactivation_link_ids( $post_id );
+		if ( ! in_array( $link_id, $pending, true ) ) {
+			$pending[] = $link_id;
+		}
+		update_post_meta( $post_id, '_sws_pending_deactivation_link_id', $pending );
+	}
+
+	/**
+	 * Removes one link from the pending-deactivation list — called
+	 * whenever that link is confirmed deactivated, OR becomes (or
+	 * stays) the product's current link again (issue #5's second
+	 * acceptance criterion: reactivating a link removes it from the
+	 * pending list, so a later retry can never accidentally kill it).
+	 *
+	 * @param int    $post_id
+	 * @param string $link_id
+	 */
+	private function clear_pending_deactivation( $post_id, $link_id ) {
+		$pending = array_values( array_diff( $this->pending_deactivation_link_ids( $post_id ), array( $link_id ) ) );
+		if ( empty( $pending ) ) {
+			delete_post_meta( $post_id, '_sws_pending_deactivation_link_id' );
+		} else {
+			update_post_meta( $post_id, '_sws_pending_deactivation_link_id', $pending );
+		}
 	}
 
 	/**
@@ -658,8 +723,8 @@ class SWS_Sync {
 			),
 		) );
 		foreach ( $query->posts as $post_id ) {
-			$link_id = get_post_meta( $post_id, '_sws_pending_deactivation_link_id', true );
-			if ( ! $link_id ) {
+			$pending_ids = $this->pending_deactivation_link_ids( $post_id );
+			if ( empty( $pending_ids ) ) {
 				continue;
 			}
 			// Never deactivate a link that has since become the CURRENT
@@ -667,19 +732,28 @@ class SWS_Sync {
 			// (e.g. it republished at the same price after this pending
 			// entry was queued, and resolve_payment_link() didn't get a
 			// chance to clear it for whatever reason) — clearing the
-			// stale flag here is enough, no API call needed. A product
-			// that is NOT published must still have its link
+			// stale entry here is enough, no API call needed. A product
+			// that is NOT published must still have its link(s)
 			// deactivated regardless of what the price-map says is
 			// "current" — an archived/trashed product's link should
 			// never stay active just because no OTHER price took over.
+			// Issue #5: this now loops over EVERY pending link for this
+			// product (previously only one could ever be remembered at
+			// a time, silently losing track of any earlier one), and
+			// re-checks "is this the current link" per entry so a
+			// DIFFERENT, genuinely-stale link is still retried even
+			// when one of the others turns out to be current again.
 			$is_published = 'publish' === get_post_status( $post_id );
-			if ( $is_published && $link_id === $this->current_payment_link_id_for( $post_id ) ) {
-				delete_post_meta( $post_id, '_sws_pending_deactivation_link_id' );
-				continue;
-			}
-			$result = $client->deactivate_payment_link( $link_id );
-			if ( ! is_wp_error( $result ) ) {
-				delete_post_meta( $post_id, '_sws_pending_deactivation_link_id' );
+			$current_link  = $is_published ? $this->current_payment_link_id_for( $post_id ) : null;
+			foreach ( $pending_ids as $link_id ) {
+				if ( $is_published && $link_id === $current_link ) {
+					$this->clear_pending_deactivation( $post_id, $link_id );
+					continue;
+				}
+				$result = $client->deactivate_payment_link( $link_id );
+				if ( ! is_wp_error( $result ) ) {
+					$this->clear_pending_deactivation( $post_id, $link_id );
+				}
 			}
 		}
 	}
@@ -900,7 +974,12 @@ class SWS_Sync {
 			$deactivate = $client->deactivate_payment_link( $link['deactivate'] );
 			if ( is_wp_error( $deactivate ) ) {
 				$this->log( "Failed to deactivate old Payment Link {$link['deactivate']} for {$stripe_id}: " . $deactivate->get_error_message() . ' — will retry next run.' );
-				update_post_meta( $product_id, '_sws_pending_deactivation_link_id', $link['deactivate'] );
+				// Issue #5: ADD to the pending list instead of
+				// overwriting it -- a second, unrelated failed
+				// deactivation (e.g. this product's price changed
+				// again before the first retry succeeded) must not
+				// silently lose track of an earlier still-pending one.
+				$this->queue_pending_deactivation( $product_id, $link['deactivate'] );
 			}
 		}
 
@@ -992,12 +1071,18 @@ class SWS_Sync {
 		// current price — that would deactivate the very link we're
 		// re-activating a few lines below.
 		if ( $existing_product_id ) {
-			$pending = get_post_meta( $existing_product_id, '_sws_pending_deactivation_link_id', true );
 			$current_price_link = $links_by_price[ $price_id ] ?? null;
-			if ( $pending && $pending !== $current_price_link ) {
+			// Issue #5: retries EVERY pending link for this product, not
+			// just a single remembered one -- a second, different
+			// failure used to silently overwrite the first, losing
+			// track of it forever.
+			foreach ( $this->pending_deactivation_link_ids( $existing_product_id ) as $pending ) {
+				if ( $pending === $current_price_link ) {
+					continue;
+				}
 				$retry = $client->deactivate_payment_link( $pending );
 				if ( ! is_wp_error( $retry ) ) {
-					delete_post_meta( $existing_product_id, '_sws_pending_deactivation_link_id' );
+					$this->clear_pending_deactivation( $existing_product_id, $pending );
 				}
 			}
 		}
@@ -1087,10 +1172,11 @@ class SWS_Sync {
 		// actually republishes it and does the real reactivation.
 		if ( $existing_product_id && $will_be_published ) {
 			delete_post_meta( $existing_product_id, '_sws_payment_link_deactivated_by_sync' );
-			$pending_link_id = get_post_meta( $existing_product_id, '_sws_pending_deactivation_link_id', true );
-			if ( $pending_link_id && $pending_link_id === $link_id ) {
-				delete_post_meta( $existing_product_id, '_sws_pending_deactivation_link_id' );
-			}
+			// Issue #5: removes just THIS link from the pending list
+			// (not the whole list), so an unrelated, genuinely-still-
+			// pending link for a DIFFERENT price on this same product
+			// survives untouched.
+			$this->clear_pending_deactivation( $existing_product_id, $link_id );
 		}
 
 		// Price actually changed to something DIFFERENT from before: the
