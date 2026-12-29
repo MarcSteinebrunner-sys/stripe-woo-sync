@@ -630,8 +630,52 @@ class SWS_Sync {
 	 */
 	private function current_payment_link_id_for( $post_id ) {
 		$price_id       = get_post_meta( $post_id, '_sws_stripe_price_id', true );
-		$links_by_price = (array) get_post_meta( $post_id, '_sws_payment_links_by_price', true );
+		$links_by_price = $this->get_links_by_price_meta( $post_id );
 		return $price_id && isset( $links_by_price[ $price_id ] ) ? $links_by_price[ $price_id ] : null;
+	}
+
+	/**
+	 * Reads `_sws_payment_links_by_price` (price_id => link_id) safely,
+	 * and migrates the OLDER, pre-"links_by_price" meta format into it
+	 * the first time it's needed (issue #4).
+	 *
+	 * Two separate bugs, one fix:
+	 * - `(array) get_post_meta( $id, $key, true )` turns a genuinely
+	 *   MISSING meta value (get_post_meta() returns '' for that) into
+	 *   `array('')` -- a one-element array containing an empty string
+	 *   -- rather than an empty array, which then got written back out
+	 *   as-is by later code. Replaced with an explicit is_array() check.
+	 * - A product synced by an EARLIER plugin version only ever had a
+	 *   single `_sws_payment_link_id` / `_sws_payment_link_price_id`
+	 *   pair, never `_sws_payment_links_by_price` at all --
+	 *   resolve_payment_link() never saw that old link, so a price
+	 *   change left it active forever (untracked, never deactivated),
+	 *   and an unchanged price with an expired Stripe idempotency key
+	 *   created a brand-new, duplicate link instead of reusing it. The
+	 *   legacy pair is migrated into the new format here, exactly
+	 *   once (guarded by $links_by_price still being empty), then
+	 *   deleted so this only ever runs once per product.
+	 *
+	 * @param int $post_id
+	 * @return array price_id => link_id
+	 */
+	private function get_links_by_price_meta( $post_id ) {
+		$raw            = get_post_meta( $post_id, '_sws_payment_links_by_price', true );
+		$links_by_price = is_array( $raw ) ? $raw : array();
+
+		if ( empty( $links_by_price ) ) {
+			$legacy_link_id  = get_post_meta( $post_id, '_sws_payment_link_id', true );
+			$legacy_price_id = get_post_meta( $post_id, '_sws_payment_link_price_id', true );
+			if ( $legacy_link_id && $legacy_price_id ) {
+				$links_by_price[ $legacy_price_id ] = $legacy_link_id;
+				update_post_meta( $post_id, '_sws_payment_links_by_price', $links_by_price );
+				delete_post_meta( $post_id, '_sws_payment_link_id' );
+				delete_post_meta( $post_id, '_sws_payment_link_price_id' );
+				$this->log( "Migrated legacy Payment Link meta for WC product #{$post_id} into _sws_payment_links_by_price." );
+			}
+		}
+
+		return $links_by_price;
 	}
 
 	/**
@@ -964,7 +1008,7 @@ class SWS_Sync {
 	 */
 	private function resolve_payment_link( $existing_product_id, $stripe_id, $default_price, $client, $will_be_published = true ) {
 		$price_id          = $default_price['id'];
-		$links_by_price     = $existing_product_id ? (array) get_post_meta( $existing_product_id, '_sws_payment_links_by_price', true ) : array();
+		$links_by_price     = $existing_product_id ? $this->get_links_by_price_meta( $existing_product_id ) : array();
 		$current_price_id  = $existing_product_id ? get_post_meta( $existing_product_id, '_sws_stripe_price_id', true ) : '';
 		$price_changed     = $current_price_id !== $price_id;
 		$to_deactivate     = null;
