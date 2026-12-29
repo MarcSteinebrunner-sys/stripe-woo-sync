@@ -103,7 +103,13 @@ sws_test_assert_equals( 'the stored list grew to 3 behind the admin\'s back', co
 $_POST['sws_action']                = 'archive_blocked';
 $_POST['sws_archive_blocked_nonce'] = wp_create_nonce( 'sws_archive_blocked' );
 $_POST['sws_confirm_hash']          = $hash_admin_saw;
+// Per review: without the stub injected here too, the handler's
+// 'archive_blocked' branch would be refused because of a REAL Stripe
+// call failing with the fake key, not because of the hash check this
+// sub-test actually wants to prove -- masking a removed/broken check.
+add_filter( 'sws_stripe_client', $inject );
 $html = sws_test33_capture_notices( 'sws_handle_manual_run' );
+remove_filter( 'sws_stripe_client', $inject );
 sws_test_assert_equals( 'stale click: refused, not success', strpos( $html, 'notice-success' ) === false, true );
 sws_test_assert_equals( 'stale click: a NOT archived', get_post_status( $wc_a ), 'publish' );
 sws_test_assert_equals( 'stale click: b NOT archived', get_post_status( $wc_b ), 'publish' );
@@ -141,7 +147,12 @@ sws_test_assert_equals( 'pa blocked again for this sub-test', count( get_option(
 $_POST['sws_action']                = 'archive_blocked';
 $_POST['sws_archive_blocked_nonce'] = wp_create_nonce( 'sws_archive_blocked' );
 unset( $_POST['sws_confirm_hash'] );
+// Per review: same reasoning as the "stale click" step above -- inject
+// the stub so a missing/broken hash check would actually be exposed
+// (a real, failing network call would otherwise mask it).
+add_filter( 'sws_stripe_client', $inject );
 $html = sws_test33_capture_notices( 'sws_handle_manual_run' );
+remove_filter( 'sws_stripe_client', $inject );
 sws_test_assert_equals( 'missing hash: refused', strpos( $html, 'notice-success' ) === false, true );
 $wc_a_now = sws_test_call_private( $sync, 'find_existing_product_id', array( $pa['id'] ) );
 sws_test_assert_equals( 'missing hash: pa NOT archived', get_post_status( $wc_a_now ), 'publish' );
