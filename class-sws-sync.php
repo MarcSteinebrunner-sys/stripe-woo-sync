@@ -183,6 +183,15 @@ class SWS_Sync {
 		$matching         = array();
 		$filtered_out     = 0;
 		$filtered_out_ids = array();
+		// Issue #36: while the filter is enabled but not yet applied, an
+		// ALREADY-synced non-matching product must keep getting its
+		// price/link/content updated normally on every regular run --
+		// only a brand-new non-matching product (never synced before)
+		// is excluded from creation. $to_upsert starts as exactly
+		// $matching and gets those already-existing stragglers added
+		// below, once filter/apply state is known; $matching itself
+		// stays the "actually matches the filter" set for reporting.
+		$to_upsert = array();
 
 		foreach ( $products as $stripe_product ) {
 			if ( $filter_enabled && ! $this->matches_metadata_filter( $stripe_product ) ) {
@@ -190,7 +199,8 @@ class SWS_Sync {
 				$filtered_out_ids[] = $stripe_product['id'];
 				continue;
 			}
-			$matching[] = $stripe_product;
+			$matching[]  = $stripe_product;
+			$to_upsert[] = $stripe_product;
 		}
 
 		$previously_published_count = $this->count_previously_synced_published();
@@ -250,9 +260,33 @@ class SWS_Sync {
 			// "seen" so the normal archive-removed-products logic below
 			// leaves it alone, exactly as if the filter weren't on.
 			$seen_stripe_ids = array_merge( $seen_stripe_ids, $filtered_out_ids );
+
+			// Issue #36: an already-synced non-matching product must
+			// ALSO keep getting updated normally (price, Payment Link,
+			// content) for as long as it merely stays "not yet
+			// archived" -- being filtered out is not the same as being
+			// frozen. Only genuinely NEW non-matching products (never
+			// synced before, no existing WooCommerce product for them)
+			// stay excluded from creation.
+			//
+			// Per review: ONLY a currently-PUBLISHED non-matching
+			// product qualifies -- a product the sync itself already
+			// archived (draft, _sws_archived_by_sync) must stay
+			// archived. Without this, editing the filter's key/value
+			// (which resets sws_filter_applied) republished and
+			// reactivated the Payment Link of every product the filter
+			// had previously archived, with no confirmation at all.
+			foreach ( $products as $stripe_product ) {
+				if ( in_array( $stripe_product['id'], $filtered_out_ids, true ) ) {
+					$existing_id = $this->find_existing_product_id( $stripe_product['id'] );
+					if ( $existing_id && 'publish' === get_post_status( $existing_id ) ) {
+						$to_upsert[] = $stripe_product;
+					}
+				}
+			}
 		}
 
-		foreach ( $matching as $stripe_product ) {
+		foreach ( $to_upsert as $stripe_product ) {
 			$seen_stripe_ids[] = $stripe_product['id'];
 			try {
 				$result = $this->upsert_woocommerce_product( $stripe_product, $client );
