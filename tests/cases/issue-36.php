@@ -8,12 +8,17 @@
  * error reported (the run just counted it as "filtered out").
  *
  * Fixed by: while the filter is enabled but not yet applied, an
- * ALREADY-synced non-matching product (one with an existing WooCommerce
- * product for it, in any status) is added to \$to_upsert alongside the
- * matching ones -- it still gets its price/link/content updated on every
- * regular run, exactly as if the filter weren't on. A genuinely NEW
- * non-matching product (no existing WooCommerce product yet) is still
- * excluded from creation; "filtered_out" is unchanged.
+ * ALREADY-synced non-matching product that is currently PUBLISHED is
+ * added to \$to_upsert alongside the matching ones -- it still gets its
+ * price/link/content updated on every regular run, exactly as if the
+ * filter weren't on. A genuinely NEW non-matching product (no existing
+ * WooCommerce product yet) is still excluded from creation; a
+ * non-matching product the sync itself already ARCHIVED (draft,
+ * _sws_archived_by_sync) stays archived -- it is never silently
+ * republished and reactivated just because the filter got edited (the
+ * first version of this fix republished every previously-archived
+ * product on the next regular run after a filter edit, with no
+ * confirmation at all); "filtered_out" is unchanged.
  *
  * Once the filter is actually applied ('apply_filter' trigger
  * succeeding), a later run that finds the same product still
@@ -137,6 +142,66 @@ remove_filter( 'sws_stripe_client', $inject );
 sws_test_assert_equals( 'once applied: a plain cron run archives it (not "keeps it updated")', $result['archived'], 1 );
 sws_test_assert_equals( 'pn archived by the regular run now that the filter is applied', get_post_status( $wc_n ), 'draft' );
 sws_test_assert_equals( 'pn price record was NOT updated to v4 (it was archived instead of upserted)', get_post_meta( $wc_n, '_sws_stripe_price_id', true ), 'price_f36n_v3' );
+
+echo "\n=== review: editing the filter must NEVER republish products it already archived ===\n";
+// Exact repro from the review: 3 products (a, b, c), only a matches.
+// Apply the filter -- b and c get archived, links deactivated.
+// Then EDIT the filter's required value (without re-applying) and run
+// a plain cron sync: b and c must stay archived, links must stay
+// inactive -- editing the filter is not a confirmation to put
+// anything back on sale.
+delete_option( SWS_OPTION_FILTER_APPLIED );
+delete_option( SWS_OPTION_ARCHIVE_CAP_BLOCKED );
+update_option( SWS_OPTION_FILTER_ENABLED, false );
+update_option( SWS_OPTION_FILTER_KEY, 'sync_to_woo' );
+update_option( SWS_OPTION_FILTER_VALUE, 'true' );
+$pa = sws_test_product( 'filt36_r_a', 'price_f36ra', 1000, 'eur', null, array( 'sync_to_woo' => 'true' ) );
+$pb = sws_test_product( 'filt36_r_b', 'price_f36rb', 1000, 'eur' );
+$pc = sws_test_product( 'filt36_r_c', 'price_f36rc', 1000, 'eur' );
+$stub->products = array( $pa, $pb, $pc );
+add_filter( 'sws_stripe_client', $inject );
+$sync->run( 'test', false ); // create all 3, filter off so far
+remove_filter( 'sws_stripe_client', $inject );
+$wc_a = sws_test_call_private( $sync, 'find_existing_product_id', array( $pa['id'] ) );
+$wc_b = sws_test_call_private( $sync, 'find_existing_product_id', array( $pb['id'] ) );
+$wc_c = sws_test_call_private( $sync, 'find_existing_product_id', array( $pc['id'] ) );
+
+update_option( SWS_OPTION_FILTER_ENABLED, true );
+add_filter( 'sws_stripe_client', $inject );
+$apply = $sync->run( 'apply_filter', false, true );
+remove_filter( 'sws_stripe_client', $inject );
+sws_test_assert_equals( 'review setup: apply_filter succeeded', empty( $apply['error'] ), true );
+sws_test_assert_equals( 'review setup: b archived', get_post_status( $wc_b ), 'draft' );
+sws_test_assert_equals( 'review setup: c archived', get_post_status( $wc_c ), 'draft' );
+$link_b = sws_test_call_private( $sync, 'current_payment_link_id_for', array( $wc_b ) );
+$link_c = sws_test_call_private( $sync, 'current_payment_link_id_for', array( $wc_c ) );
+sws_test_assert_equals( 'review setup: b\'s link deactivated', in_array( $link_b, $stub->deactivated, true ), true );
+sws_test_assert_equals( 'review setup: c\'s link deactivated', in_array( $link_c, $stub->deactivated, true ), true );
+
+// Edit the filter's required value WITHOUT re-applying -- this resets
+// SWS_OPTION_FILTER_APPLIED (issue #20's own existing behavior).
+update_option( SWS_OPTION_FILTER_VALUE, 'yes' ); // was 'true'
+sws_test_assert_equals( 'review: editing the value reset applied to false', get_option( SWS_OPTION_FILTER_APPLIED, false ), false );
+
+add_filter( 'sws_stripe_client', $inject );
+$result = $sync->run( 'cron', false );
+remove_filter( 'sws_stripe_client', $inject );
+sws_test_assert_equals( 'review: b stays a draft -- NOT republished by the mere filter edit', get_post_status( $wc_b ), 'draft' );
+sws_test_assert_equals( 'review: c stays a draft too', get_post_status( $wc_c ), 'draft' );
+sws_test_assert_equals( 'review: b\'s link was NOT reactivated', in_array( $link_b, $stub->reactivated, true ), false );
+sws_test_assert_equals( 'review: c\'s link was NOT reactivated either', in_array( $link_c, $stub->reactivated, true ), false );
+sws_test_assert_equals( 'review: nothing was archived again either (already archived)', $result['archived'], 0 );
+
+echo "\n=== review: upgrade scenario -- sws_filter_applied missing entirely behaves the same way ===\n";
+// Simulates a shop that already had the filter enforced BEFORE
+// SWS_OPTION_FILTER_APPLIED existed (a fresh install/upgrade edge
+// case): deleting the option entirely, not just setting it false.
+delete_option( SWS_OPTION_FILTER_APPLIED );
+add_filter( 'sws_stripe_client', $inject );
+$result = $sync->run( 'cron', false );
+remove_filter( 'sws_stripe_client', $inject );
+sws_test_assert_equals( 'upgrade scenario: b still a draft', get_post_status( $wc_b ), 'draft' );
+sws_test_assert_equals( 'upgrade scenario: c still a draft', get_post_status( $wc_c ), 'draft' );
 
 delete_option( SWS_OPTION_FILTER_APPLIED );
 update_option( SWS_OPTION_FILTER_ENABLED, false );

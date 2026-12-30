@@ -268,11 +268,20 @@ class SWS_Sync {
 			// frozen. Only genuinely NEW non-matching products (never
 			// synced before, no existing WooCommerce product for them)
 			// stay excluded from creation.
+			//
+			// Per review: ONLY a currently-PUBLISHED non-matching
+			// product qualifies -- a product the sync itself already
+			// archived (draft, _sws_archived_by_sync) must stay
+			// archived. Without this, editing the filter's key/value
+			// (which resets sws_filter_applied) republished and
+			// reactivated the Payment Link of every product the filter
+			// had previously archived, with no confirmation at all.
 			foreach ( $products as $stripe_product ) {
-				if ( in_array( $stripe_product['id'], $filtered_out_ids, true )
-					&& null !== $this->find_existing_product_id( $stripe_product['id'] )
-				) {
-					$to_upsert[] = $stripe_product;
+				if ( in_array( $stripe_product['id'], $filtered_out_ids, true ) ) {
+					$existing_id = $this->find_existing_product_id( $stripe_product['id'] );
+					if ( $existing_id && 'publish' === get_post_status( $existing_id ) ) {
+						$to_upsert[] = $stripe_product;
+					}
 				}
 			}
 		}
