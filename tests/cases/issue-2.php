@@ -48,7 +48,7 @@ $no_price2 = array( 'id' => $p2['id'], 'name' => 'x', 'description' => '' );
 sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $no_price2, $stub ) );
 sws_test_assert_equals( 'archived even though deactivation failed (WooCommerce side is not blocked by it)', get_post_status( $wc_id2 ), 'draft' );
 sws_test_assert_equals( 'first attempt did NOT record a success', in_array( $link_id2, $stub->deactivated, true ), false );
-sws_test_assert_equals( 'failure is flagged for retry', get_post_meta( $wc_id2, '_sws_pending_deactivation_link_id', true ), $link_id2 );
+sws_test_assert_equals( 'failure is flagged for retry', get_post_meta( $wc_id2, '_sws_pending_deactivation_link_id', true ), array( $link_id2 ) );
 
 // A product that stays archived forever never goes through
 // upsert_woocommerce_product() again -- retry_pending_link_deactivations()
@@ -101,7 +101,7 @@ $stub->fail_deactivate_once_for[] = $link_id4;
 $no_price4 = array( 'id' => $p4['id'], 'name' => 'x', 'description' => '' );
 sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $no_price4, $stub ) );
 sws_test_assert_equals( 'step1: archived', get_post_status( $wc_id4 ), 'draft' );
-sws_test_assert_equals( 'step1: deactivation pending (failed)', get_post_meta( $wc_id4, '_sws_pending_deactivation_link_id', true ), $link_id4 );
+sws_test_assert_equals( 'step1: deactivation pending (failed)', get_post_meta( $wc_id4, '_sws_pending_deactivation_link_id', true ), array( $link_id4 ) );
 
 // Step 2: product returns on Stripe at the SAME price -> gets
 // republished, link reactivated -- even though the Step-1 deactivation
@@ -127,7 +127,7 @@ $link_id5 = sws_test_call_private( $sync, 'current_payment_link_id_for', array( 
 $stub->fail_deactivate_once_for[] = $link_id5;
 $no_price5 = array( 'id' => $p5['id'], 'name' => 'x', 'description' => '' );
 sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $no_price5, $stub ) );
-sws_test_assert_equals( 'archived, deactivation pending (failed)', get_post_meta( $wc_id5, '_sws_pending_deactivation_link_id', true ), $link_id5 );
+sws_test_assert_equals( 'archived, deactivation pending (failed)', get_post_meta( $wc_id5, '_sws_pending_deactivation_link_id', true ), array( $link_id5 ) );
 wp_trash_post( $wc_id5 ); // admin trashes the already-archived product
 sws_test_assert_equals( 'now in the trash', get_post_status( $wc_id5 ), 'trash' );
 sws_test_call_private( $sync, 'retry_pending_link_deactivations', array( $stub ) );

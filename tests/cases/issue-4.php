@@ -15,17 +15,33 @@
  *
  * Related bug, same area: `(array) get_post_meta( $id, $key, true )`
  * turns a genuinely MISSING meta value (get_post_meta() returns '' for
- * that) into `array('')` -- a one-element array containing an empty
- * string -- not an empty array, which then got written back out as-is.
+ * that) into `array( 0 => '' )` -- an integer key 0 with an empty
+ * string value -- not an empty array, which then got written back out
+ * as-is once any real price was added alongside it (visible as a
+ * stray `"0":""` entry once persisted/JSON'd).
  *
- * Fixed by get_links_by_price_meta(): migrates the legacy pair into
- * `_sws_payment_links_by_price` exactly once (then deletes the legacy
- * meta), and returns a genuinely empty array when nothing is on record
- * at all, instead of (array) casting '' into array('').
+ * Fixed by get_links_by_price_meta():
+ * - Migrates the legacy pair into `_sws_payment_links_by_price`
+ *   whenever it's present, REGARDLESS of how many real entries are
+ *   already on record (the first version of this fix only migrated
+ *   while that meta was still completely empty -- but every version
+ *   since v0.2.0 writes it on the very first sync, so in practice it
+ *   almost never was). Never overwrites an existing entry for that
+ *   same price.
+ * - If the migrated legacy link isn't the product's CURRENT one (the
+ *   price already moved on), queues it via #39's pending-deactivation
+ *   list -- the normal price-change code path never saw it either, so
+ *   without this it would still just stay active forever.
+ * - Returns a genuinely empty array when nothing is on record at all,
+ *   and drops the stray `0 => ''` entry regardless.
+ * - A `$persist` parameter (false during a dry run) makes the migrated/
+ *   cleaned values available for the PREVIEW without writing, deleting
+ *   or queueing anything -- a dry run must change nothing on `main`.
  *
- * SAFETY: uses the same direct private-method-call style as
- * issue-2.php/issue-5.php (not SWS_Sync::run()) -- these scenarios are
- * entirely about one product's own meta.
+ * SAFETY: scenarios 1-3 use the same direct private-method-call style
+ * as issue-2.php/issue-5.php (one product's own meta); the dry-run
+ * scenario goes through SWS_Sync::run() since dry-run behavior is
+ * decided at that level, not inside a single private method call.
  */
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -100,3 +116,92 @@ $wc_id3 = sws_test_call_private( $sync, 'find_existing_product_id', array( $p3['
 $links3 = get_post_meta( $wc_id3, '_sws_payment_links_by_price', true );
 sws_test_assert_equals( 'exactly one entry, no stray empty-string key', count( $links3 ), 1 );
 sws_test_assert_equals( 'no bogus empty-string key present', isset( $links3[''] ), false );
+
+echo "\n=== review: product already synced AFTER the update -- legacy pair ignored because links_by_price wasn't empty ===\n";
+// Exact repro from the review: product only had the legacy pair, the
+// price changed in Stripe, and it got synced by code that already
+// stores the new format (so links_by_price is never empty after
+// that) -- WITHOUT this PR's fix. Simulates "sync with the previous
+// code, which also leaves the stray 0=>'' entry behind".
+$stub = new SWS_Stripe_Client_Stub();
+$p4 = sws_test_product( 'legacy4_d', 'price_leg4d_a1', 1000, 'eur' );
+sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $p4, $stub ) );
+$wc_id4  = sws_test_call_private( $sync, 'find_existing_product_id', array( $p4['id'] ) );
+$link_a1 = sws_test_call_private( $sync, 'current_payment_link_id_for', array( $wc_id4 ) );
+
+// Back-date it to "only the legacy pair was ever written" (pl_a1 / a1).
+delete_post_meta( $wc_id4, '_sws_payment_links_by_price' );
+update_post_meta( $wc_id4, '_sws_payment_link_id', $link_a1 );
+update_post_meta( $wc_id4, '_sws_payment_link_price_id', $p4['default_price']['id'] );
+
+// Simulate "synced once more by a version that already uses the new
+// format, but never saw the legacy pair" -- price changes to a2, and
+// links_by_price ends up with the stray 0=>'' entry PLUS the new
+// price, exactly as the review describes, with the legacy pair
+// UNTOUCHED (a buggy older build of this exact fix would do this).
+$p4_a2 = sws_test_product( 'legacy4_d', 'price_leg4d_a2', 2000, 'eur' );
+$link_a2 = 'plink_legacy4d_a2';
+update_post_meta( $wc_id4, '_sws_payment_links_by_price', array( 0 => '', $p4_a2['default_price']['id'] => $link_a2 ) );
+update_post_meta( $wc_id4, '_sws_stripe_price_id', $p4_a2['default_price']['id'] );
+update_post_meta( $wc_id4, '_sws_payment_link_url', 'https://buy.stripe.com/' . $link_a2 );
+// Legacy pair is still there -- never migrated, exactly the bug.
+sws_test_assert_equals( 'review setup: legacy pair still present before this run', get_post_meta( $wc_id4, '_sws_payment_link_id', true ), $link_a1 );
+
+// A plain sync run now, at the SAME (a2) price, must still migrate
+// the legacy pair (because it's present at all, not because
+// links_by_price happened to be empty), drop the stray 0=>'' entry,
+// recognize pl_a1 is NOT the current link (a2 is), and queue it for
+// deactivation -- then actually deactivate it via the normal pending-
+// retry pass in resolve_payment_link(), all in this one run.
+sws_test_call_private( $sync, 'upsert_woocommerce_product', array( $p4_a2, $stub ) );
+sws_test_assert_equals( 'the legacy link pl_a1 was deactivated even though links_by_price was non-empty', in_array( $link_a1, $stub->deactivated, true ), true );
+$links4 = get_post_meta( $wc_id4, '_sws_payment_links_by_price', true );
+sws_test_assert_equals( 'the stray 0=>\'\' entry is gone', array_key_exists( 0, $links4 ), false );
+sws_test_assert_equals( 'the legacy price/link is still on record (migrated, not dropped)', $links4[ $p4['default_price']['id'] ] ?? null, $link_a1 );
+sws_test_assert_equals( 'the a2 entry was not overwritten by the migration', $links4[ $p4_a2['default_price']['id'] ] ?? null, $link_a2 );
+sws_test_assert_equals( 'the legacy _sws_payment_link_id meta is gone', get_post_meta( $wc_id4, '_sws_payment_link_id', true ), '' );
+sws_test_assert_equals( 'the legacy _sws_payment_link_price_id meta is gone too', get_post_meta( $wc_id4, '_sws_payment_link_price_id', true ), '' );
+sws_test_assert_equals( 'no duplicate link was created for the unchanged a2 price', count( array_filter( $stub->created_links, function ( $l ) use ( $p4_a2 ) { return $l['price_id'] === $p4_a2['default_price']['id']; } ) ), 0 );
+
+echo "\n=== review: a dry run must not write, delete or queue anything ===\n";
+$previous_key3 = sws_test_set_fake_api_key();
+$stub = new SWS_Stripe_Client_Stub();
+$p5 = sws_test_product( 'legacy4_e', 'price_leg4e_a1', 1000, 'eur' );
+$inject5 = function () use ( $stub ) {
+	return $stub;
+};
+add_filter( 'sws_stripe_client', $inject5 );
+$stub->products = array( $p5 );
+$sync5 = new SWS_Sync();
+$sync5->run( 'test', false ); // real sync, creates it
+remove_filter( 'sws_stripe_client', $inject5 );
+$wc_id5  = sws_test_call_private( $sync, 'find_existing_product_id', array( $p5['id'] ) );
+$link_e1 = sws_test_call_private( $sync, 'current_payment_link_id_for', array( $wc_id5 ) );
+delete_post_meta( $wc_id5, '_sws_payment_links_by_price' );
+update_post_meta( $wc_id5, '_sws_payment_link_id', $link_e1 );
+update_post_meta( $wc_id5, '_sws_payment_link_price_id', $p5['default_price']['id'] );
+
+// Snapshot everything that must stay untouched by a dry run.
+$meta_before = array(
+	'_sws_payment_links_by_price' => get_post_meta( $wc_id5, '_sws_payment_links_by_price', true ),
+	'_sws_payment_link_id'        => get_post_meta( $wc_id5, '_sws_payment_link_id', true ),
+	'_sws_payment_link_price_id'  => get_post_meta( $wc_id5, '_sws_payment_link_price_id', true ),
+	'_sws_pending_deactivation_link_id' => get_post_meta( $wc_id5, '_sws_pending_deactivation_link_id', true ),
+);
+$deactivated_before = count( $stub->deactivated );
+$created_before     = count( $stub->created_links );
+
+$p5_a2 = sws_test_product( 'legacy4_e', 'price_leg4e_a2', 2000, 'eur' );
+$stub->products = array( $p5_a2 );
+add_filter( 'sws_stripe_client', $inject5 );
+$dry_result = $sync5->run( 'dry_run', true ); // DRY RUN -- price change + legacy pair present
+remove_filter( 'sws_stripe_client', $inject5 );
+
+sws_test_assert_equals( 'dry run: no error', empty( $dry_result['error'] ), true );
+sws_test_assert_equals( 'dry run: _sws_payment_links_by_price unchanged', get_post_meta( $wc_id5, '_sws_payment_links_by_price', true ), $meta_before['_sws_payment_links_by_price'] );
+sws_test_assert_equals( 'dry run: legacy _sws_payment_link_id NOT deleted', get_post_meta( $wc_id5, '_sws_payment_link_id', true ), $meta_before['_sws_payment_link_id'] );
+sws_test_assert_equals( 'dry run: legacy _sws_payment_link_price_id NOT deleted', get_post_meta( $wc_id5, '_sws_payment_link_price_id', true ), $meta_before['_sws_payment_link_price_id'] );
+sws_test_assert_equals( 'dry run: nothing queued for pending deactivation', get_post_meta( $wc_id5, '_sws_pending_deactivation_link_id', true ), $meta_before['_sws_pending_deactivation_link_id'] );
+sws_test_assert_equals( 'dry run: no real deactivation call was made', count( $stub->deactivated ), $deactivated_before );
+sws_test_assert_equals( 'dry run: no real link was created either', count( $stub->created_links ), $created_before );
+sws_test_restore_api_key( $previous_key3 );
