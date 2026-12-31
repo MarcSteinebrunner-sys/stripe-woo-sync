@@ -205,3 +205,72 @@ sws_test_assert_equals( 'dry run: nothing queued for pending deactivation', get_
 sws_test_assert_equals( 'dry run: no real deactivation call was made', count( $stub->deactivated ), $deactivated_before );
 sws_test_assert_equals( 'dry run: no real link was created either', count( $stub->created_links ), $created_before );
 sws_test_restore_api_key( $previous_key3 );
+
+echo "\n=== review follow-up: the SAME price already has a DIFFERENT link on record ===\n";
+// Exact repro from the latest review: product with only the legacy
+// pair (pl_old / a1), link active, idempotency key expired. Synced
+// with a build that doesn't know about migration yet at the SAME
+// price -- it never sees pl_old, so it creates a brand-new pl_new for
+// a1 instead of reusing it. Result on disk: links_by_price has an
+// entry for a1 already (pl_new), while the legacy pair STILL points
+// at a DIFFERENT link (pl_old) for that very same price.
+$previous_key4 = sws_test_set_fake_api_key();
+$stub = new SWS_Stripe_Client_Stub();
+$p6 = sws_test_product( 'legacy4_f', 'price_leg4f_a1', 1000, 'eur' );
+$inject6 = function () use ( $stub ) {
+	return $stub;
+};
+add_filter( 'sws_stripe_client', $inject6 );
+$stub->products = array( $p6 );
+$sync6 = new SWS_Sync();
+$sync6->run( 'test', false ); // real sync, creates it with pl_old
+remove_filter( 'sws_stripe_client', $inject6 );
+$wc_id6  = sws_test_call_private( $sync, 'find_existing_product_id', array( $p6['id'] ) );
+$link_old = sws_test_call_private( $sync, 'current_payment_link_id_for', array( $wc_id6 ) );
+
+// Simulate the "synced again with a pre-migration build, same price"
+// state: legacy pair kept pointing at pl_old, but links_by_price now
+// has a DIFFERENT, newer link (pl_new) for the exact same price.
+$link_new = 'plink_legacy4f_new';
+update_post_meta( $wc_id6, '_sws_payment_links_by_price', array( $p6['default_price']['id'] => $link_new ) );
+update_post_meta( $wc_id6, '_sws_payment_link_id', $link_old );
+update_post_meta( $wc_id6, '_sws_payment_link_price_id', $p6['default_price']['id'] );
+
+// A plain sync run at the SAME (unchanged) price must now (a) keep
+// using pl_new (it's the one on record for that price -- never
+// overwritten), (b) queue pl_old for deactivation since it's a
+// DIFFERENT, now-orphaned link for the very same price, and (c)
+// still delete the legacy pair once that's handled.
+add_filter( 'sws_stripe_client', $inject6 );
+$sync6->run( 'test', false );
+remove_filter( 'sws_stripe_client', $inject6 );
+sws_test_assert_equals( 'pl_old (the conflicting legacy link) was deactivated', in_array( $link_old, $stub->deactivated, true ), true );
+$links6 = get_post_meta( $wc_id6, '_sws_payment_links_by_price', true );
+sws_test_assert_equals( 'pl_new (the already-recorded link) was NOT overwritten by the legacy pair', $links6[ $p6['default_price']['id'] ] ?? null, $link_new );
+sws_test_assert_equals( 'the legacy _sws_payment_link_id meta is gone', get_post_meta( $wc_id6, '_sws_payment_link_id', true ), '' );
+sws_test_assert_equals( 'the legacy _sws_payment_link_price_id meta is gone too', get_post_meta( $wc_id6, '_sws_payment_link_price_id', true ), '' );
+sws_test_assert_equals( 'no duplicate/third link was created for the unchanged price', count( array_filter( $stub->created_links, function ( $l ) use ( $p6 ) { return $l['price_id'] === $p6['default_price']['id']; } ) ), 1 );
+
+echo "\n=== review follow-up: both IDs the same -- nothing queued, nothing to do ===\n";
+$stub = new SWS_Stripe_Client_Stub();
+$p7 = sws_test_product( 'legacy4_g', 'price_leg4g_a1', 1000, 'eur' );
+$inject7 = function () use ( $stub ) {
+	return $stub;
+};
+add_filter( 'sws_stripe_client', $inject7 );
+$stub->products = array( $p7 );
+$sync7 = new SWS_Sync();
+$sync7->run( 'test', false );
+remove_filter( 'sws_stripe_client', $inject7 );
+$wc_id7  = sws_test_call_private( $sync, 'find_existing_product_id', array( $p7['id'] ) );
+$link_g1 = sws_test_call_private( $sync, 'current_payment_link_id_for', array( $wc_id7 ) );
+// Legacy pair happens to point at the EXACT SAME link already on
+// record for that price -- a no-op case, nothing should be queued.
+update_post_meta( $wc_id7, '_sws_payment_link_id', $link_g1 );
+update_post_meta( $wc_id7, '_sws_payment_link_price_id', $p7['default_price']['id'] );
+add_filter( 'sws_stripe_client', $inject7 );
+$sync7->run( 'test', false );
+remove_filter( 'sws_stripe_client', $inject7 );
+sws_test_assert_equals( 'nothing was deactivated -- both IDs were already identical', count( $stub->deactivated ), 0 );
+sws_test_assert_equals( 'the legacy pair is still cleaned up', get_post_meta( $wc_id7, '_sws_payment_link_id', true ), '' );
+sws_test_restore_api_key( $previous_key4 );

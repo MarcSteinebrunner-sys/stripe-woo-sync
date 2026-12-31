@@ -704,6 +704,17 @@ class SWS_Sync {
 				if ( $persist && $current_price_id && $legacy_price_id !== $current_price_id ) {
 					$this->queue_pending_deactivation( $post_id, $legacy_link_id );
 				}
+			} elseif ( $persist && $links_by_price[ $legacy_price_id ] !== $legacy_link_id ) {
+				// The SAME price already has a DIFFERENT link on
+				// record (e.g. a shop that synced with an older,
+				// pre-migration build in between: it created a brand
+				// new link for the unchanged price because it never
+				// saw the legacy pair, leaving the old one active and
+				// untracked). The legacy link is never the one in use
+				// here by definition -- queue it for deactivation
+				// before the legacy meta is deleted below, or it's
+				// lost track of forever, same as the #4 bug itself.
+				$this->queue_pending_deactivation( $post_id, $legacy_link_id );
 			}
 			if ( $persist ) {
 				delete_post_meta( $post_id, '_sws_payment_link_id' );
