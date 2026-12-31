@@ -664,8 +664,104 @@ class SWS_Sync {
 	 */
 	private function current_payment_link_id_for( $post_id ) {
 		$price_id       = get_post_meta( $post_id, '_sws_stripe_price_id', true );
-		$links_by_price = (array) get_post_meta( $post_id, '_sws_payment_links_by_price', true );
+		$links_by_price = $this->get_links_by_price_meta( $post_id );
 		return $price_id && isset( $links_by_price[ $price_id ] ) ? $links_by_price[ $price_id ] : null;
+	}
+
+	/**
+	 * Reads `_sws_payment_links_by_price` (price_id => link_id) safely,
+	 * migrates the OLDER, pre-"links_by_price" meta format into it, and
+	 * drops any stray garbage entry (issue #4).
+	 *
+	 * Bugs fixed here:
+	 * - `(array) get_post_meta( $id, $key, true )` turned a genuinely
+	 *   MISSING meta value (get_post_meta() returns '' for that) into
+	 *   `array('')` -- a one-element array with an empty-string KEY --
+	 *   which then got written back out as-is by later code, on every
+	 *   shop that had ever synced before this fix. Any such stray
+	 *   `''` key is dropped here, regardless of whether migration runs.
+	 * - A product synced by an EARLIER plugin version had only a
+	 *   single `_sws_payment_link_id` / `_sws_payment_link_price_id`
+	 *   pair. The first version of this fix only migrated it while
+	 *   `_sws_payment_links_by_price` was still completely empty --
+	 *   but every version since v0.2.0 writes that meta on the FIRST
+	 *   sync, so by the time a shop upgrades to this fix it is
+	 *   normally no longer empty, and the legacy pair was never
+	 *   migrated at all. Fixed: migration now runs whenever the
+	 *   legacy pair is present, however many entries are already on
+	 *   record -- without overwriting an existing entry for that same
+	 *   price. If the legacy link turns out not to be the product's
+	 *   CURRENT one (price already moved on), it's queued via #39's
+	 *   pending-deactivation list rather than assumed already handled,
+	 *   since the normal price-change code path never saw it either.
+	 *
+	 * @param int  $post_id
+	 * @param bool $persist Pass false from a dry run: the migrated/
+	 *                       cleaned values are still returned and USED
+	 *                       for the preview, but nothing is written to
+	 *                       the database and nothing is queued.
+	 * @return array price_id => link_id
+	 */
+	private function get_links_by_price_meta( $post_id, $persist = true ) {
+		$raw            = get_post_meta( $post_id, '_sws_payment_links_by_price', true );
+		$links_by_price = is_array( $raw ) ? $raw : array();
+		$changed        = false;
+
+		// Drop the stray `0 => ''` garbage entry left behind by the old
+		// `(array) get_post_meta(...)` cast: a genuinely missing meta
+		// value makes get_post_meta() return '' (single=true mode),
+		// and `(array) ''` is `array(0 => '')` -- an integer key 0
+		// with an empty string value -- NOT an empty array. Once any
+		// real price got added afterwards, that stray entry stayed
+		// mixed in forever (seen as `"0":""` once persisted/JSON'd).
+		foreach ( array( 0, '', null ) as $stray_key ) {
+			if ( array_key_exists( $stray_key, $links_by_price ) && '' === $links_by_price[ $stray_key ] ) {
+				unset( $links_by_price[ $stray_key ] );
+				$changed = true;
+			}
+		}
+
+		$legacy_link_id  = get_post_meta( $post_id, '_sws_payment_link_id', true );
+		$legacy_price_id = get_post_meta( $post_id, '_sws_payment_link_price_id', true );
+		if ( $legacy_link_id && $legacy_price_id ) {
+			if ( ! isset( $links_by_price[ $legacy_price_id ] ) ) {
+				$links_by_price[ $legacy_price_id ] = $legacy_link_id;
+				$changed                             = true;
+
+				// The legacy link is only "current" if it matches the
+				// product's current price. If it doesn't, the normal
+				// price-change code in resolve_payment_link() never
+				// saw it (it was invisible before this fix), so it
+				// must be queued explicitly or it stays active
+				// forever, untracked -- exactly the bug #4 reports.
+				$current_price_id = get_post_meta( $post_id, '_sws_stripe_price_id', true );
+				if ( $persist && $current_price_id && $legacy_price_id !== $current_price_id ) {
+					$this->queue_pending_deactivation( $post_id, $legacy_link_id );
+				}
+			} elseif ( $persist && $links_by_price[ $legacy_price_id ] !== $legacy_link_id ) {
+				// The SAME price already has a DIFFERENT link on
+				// record (e.g. a shop that synced with an older,
+				// pre-migration build in between: it created a brand
+				// new link for the unchanged price because it never
+				// saw the legacy pair, leaving the old one active and
+				// untracked). The legacy link is never the one in use
+				// here by definition -- queue it for deactivation
+				// before the legacy meta is deleted below, or it's
+				// lost track of forever, same as the #4 bug itself.
+				$this->queue_pending_deactivation( $post_id, $legacy_link_id );
+			}
+			if ( $persist ) {
+				delete_post_meta( $post_id, '_sws_payment_link_id' );
+				delete_post_meta( $post_id, '_sws_payment_link_price_id' );
+				$this->log( "Migrated legacy Payment Link meta for WC product #{$post_id} into _sws_payment_links_by_price." );
+			}
+		}
+
+		if ( $persist && $changed ) {
+			update_post_meta( $post_id, '_sws_payment_links_by_price', $links_by_price );
+		}
+
+		return $links_by_price;
 	}
 
 	/**
@@ -1077,7 +1173,7 @@ class SWS_Sync {
 	 */
 	private function resolve_payment_link( $existing_product_id, $stripe_id, $default_price, $client, $will_be_published = true ) {
 		$price_id          = $default_price['id'];
-		$links_by_price     = $existing_product_id ? (array) get_post_meta( $existing_product_id, '_sws_payment_links_by_price', true ) : array();
+		$links_by_price     = $existing_product_id ? $this->get_links_by_price_meta( $existing_product_id, ! $this->dry_run ) : array();
 		$current_price_id  = $existing_product_id ? get_post_meta( $existing_product_id, '_sws_stripe_price_id', true ) : '';
 		$price_changed     = $current_price_id !== $price_id;
 		$to_deactivate     = null;
